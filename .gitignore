@@ -1,0 +1,63 @@
+# Gradle y compilación
+.gradle/
+.kotlin/
+build/
+**/build/
+*.iml
+
+# Compilación nativa (NDK / CMake)
+.cxx/
+**/.cxx/
+.externalNativeBuild/
+**/.externalNativeBuild/
+
+# Configuración local de tu PC (NO subir)
+local.properties
+
+# Android Studio / IntelliJ
+.idea/
+.navigation/
+captures/
+output.json
+
+# Binarios, paquetes y archivos comprimidos
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.gz
+*.7z
+*.rar
+
+# Firmas, llaves y secretos (NO subir)
+*.jks
+*.keystore
+keystore.properties
+key.properties
+*.pem
+*.p12
+.env
+.env.*
+
+# Logs, temporales y caché del sistema operativo
+*.log
+*.tmp
+*.bak
+*.swp
+*~
+.DS_Store
+Thumbs.db
+Desktop.ini
+ehthumbs.db
+
+# Otros archivos generados
+proguard/
+mapping.txt
+*.hprof
+*.prof
+release/
