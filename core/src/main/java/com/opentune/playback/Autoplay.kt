@@ -105,10 +105,13 @@ object Autoplay {
      * The songs to base more radio on: the last one queued, then earlier ones
      * walking back through the end of the queue, one per artist, so a queue
      * that moved between artists carries on from all of them, not only the
-     * last. [usable] says which songs have radio at all.
+     * last. [usable] says which songs have radio at all. With [similar], the
+     * last song alone: its radio is the vein the queue carries on in, and
+     * anything earlier only drifts it away.
      */
-    fun seeds(queue: List<Song>, usable: (Song) -> Boolean): List<Song> {
+    fun seeds(queue: List<Song>, usable: (Song) -> Boolean, similar: Boolean = false): List<Song> {
         val last = queue.lastOrNull()?.takeIf(usable) ?: return emptyList()
+        if (similar) return listOf(last)
         val picked = mutableListOf(last)
         val artists = mutableSetOf(artistKey(last))
         for (song in queue.dropLast(1).takeLast(SEED_WINDOW).asReversed()) {

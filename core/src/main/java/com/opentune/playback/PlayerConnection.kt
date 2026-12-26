@@ -408,9 +408,12 @@ class PlayerConnection(private val context: Context) {
 
     /**
      * Starts [song] on its own, replacing the queue but for the songs queued
-     * by hand, which come next. The service fills in radio after them.
+     * by hand, which come next. The service fills in radio after them. With
+     * [replaceQueue], as a station started on purpose: the whole queue goes,
+     * hand-queued songs too, so what comes next is that song's radio, not
+     * what was already waiting in it.
      */
-    fun play(song: Song, source: String? = null, asVideo: Boolean = false) {
+    fun play(song: Song, source: String? = null, asVideo: Boolean = false, replaceQueue: Boolean = false) {
         val controller = controller ?: return
         // Anything played withdraws a video card's request still waiting, unless it is that card.
         PlaybackRequests.startAsVideo(song.videoId.takeIf { asVideo })
@@ -418,7 +421,7 @@ class PlayerConnection(private val context: Context) {
         _source.value = source
         endSmartShuffle()
         SmartShuffle.clear()
-        val kept = handQueued(controller)
+        val kept = if (replaceQueue) emptyList() else handQueued(controller)
         beforeShuffle = null
         beforeSmart = null
         // A long list still landing behind the last playAll stops here: its songs belong to that queue, not this one.

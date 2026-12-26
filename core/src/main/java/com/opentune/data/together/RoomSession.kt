@@ -45,10 +45,16 @@ internal interface RoomPlayer {
     fun playAll(songs: List<Song>, startIndex: Int, shuffle: Boolean, source: String?, startPositionMs: Long)
     fun replaceUpcoming(songs: List<Song>)
     fun addToQueue(song: Song)
+    /** Queues [song] to play after what's playing now. */
+    fun playNext(song: Song)
     /** Starts [song] now, keeping the rest of the queue after it. */
     fun playNow(song: Song)
     fun skipNext()
     fun skipPrevious()
+    /** Takes the queued song at [index] out of the queue. */
+    fun removeQueueItem(index: Int)
+    /** Moves the queued song at [from] to [to], both queue indices. */
+    fun moveQueueItem(from: Int, to: Int)
 }
 
 
@@ -79,6 +85,14 @@ private const val HERE_MS = 10_000L
 /** A guest not heard from for this long has gone: several check-ins, all lost. */
 private const val MEMBER_TIMEOUT_MS = 45_000L
 private const val HOST_TIMEOUT_MS = 25_000L
+/** Paused, the position stands still: the room needs checking on far less often. */
+private const val PAUSED_HEARTBEAT_MS = 8_000L
+/** A typing sign not refreshed in this long has stopped. */
+private const val TYPING_QUIET_MS = 5_000L
+/** How much of the room's queue is sent and shown. */
+private const val ROOM_QUEUE_SHOWN = 15
+/** A not-yet-queued mark stays believed for this long before it's let go (see [RoomSession.sendState]). */
+private const val ADDED_GRACE_MS = 15_000L
 private const val MAX_CHAT = 100
 private const val TAG = "Together"
 /**
@@ -116,6 +130,7 @@ internal class RoomSession(
     /** Whether people who knock wait for the host to let them in. */
     askToJoin: Boolean = true,
     private val talkSink: TalkSink = TalkSink { _, _, _, _, _ -> },
+    private val chatLog: RoomChatLog? = null,
     private val hereMs: Long = HERE_MS,
     private val memberTimeoutMs: Long = MEMBER_TIMEOUT_MS,
 ) {
@@ -146,6 +161,12 @@ internal class RoomSession(
     private var open = false
     private var lastSent: Msg.State? = null
     private var lastSentLocal = 0L
+    /** Who put each queued song in the room's queue, by id; songs the host plays itself need no entry. */
+    private val addedBy = mutableMapOf<String, String>()
+    /** When each of [addedBy]'s entries was made, so one can be noted a moment before the song lands in the queue. */
+    private val addedAt = mutableMapOf<String, Long>()
+    /** The last queue sent in full, to tell a change from a heartbeat that would repeat it. */
+    private var lastQueue: List<Track> = emptyList()
 
     // guest
     private var hostKey: String? = null
@@ -166,6 +187,11 @@ internal class RoomSession(
 
     fun start() {
         update { it.copy(myId = me) }
+        // What was said before this phone was last thrown out of the room, so
+        // rejoining isn't starting the conversation over (see [RoomChatLog]).
+        chatLog?.load(MAX_CHAT)?.takeIf { it.isNotEmpty() }?.let { saved ->
+            update { r -> if (r.chat.isEmpty()) r.copy(chat = saved) else r }
+        }
         pool.start()
         jobs += main.launch { pool.connected.collect { n -> update { it.copy(relays = n, phase = if (it.phase == Phase.Connecting && n > 0) (if (hosting) Phase.Live else Phase.FindingHost) else it.phase) } } }
         // Opening a message is AES and JSON (and, the first time, the room
@@ -203,6 +229,8 @@ internal class RoomSession(
 
     fun stop(saying: Boolean) {
         if (saying) send(if (hosting) Msg.End else Msg.Bye)
+        // Left on purpose: the conversation is over for good, not paused.
+        if (saying) chatLog?.clear()
         setRate(1f)
         main.launch {
             delay(600) // let the goodbye go out
@@ -220,7 +248,10 @@ internal class RoomSession(
         state.update { r -> if (r == null || r.code != code) r else f(r) }
     }
 
-    private fun addChat(line: ChatLine) = update { it.copy(chat = (it.chat + line).takeLast(MAX_CHAT)) }
+    private fun addChat(line: ChatLine) {
+        update { it.copy(chat = (it.chat + line).takeLast(MAX_CHAT)) }
+        chatLog?.append(line)
+    }
 
     private fun setRate(r: Float) {
         // Changes under half a percent aren't worth a call across to the player service.
@@ -258,7 +289,7 @@ internal class RoomSession(
                 // A seek shows up as the position jumping from where it should be.
                 val jumped = sent != null && sent.track != null &&
                     kotlin.math.abs(pos - targetPosition(sent, now, 0)) > 2_000
-                if (jumped || now - lastSentLocal > HEARTBEAT_MS) sendState()
+                if (jumped || now - lastSentLocal > (if (p.playWhenReady.value) HEARTBEAT_MS else PAUSED_HEARTBEAT_MS)) sendState()
                 if (requests.values.removeAll { now - it.lastSeen > REQUEST_TIMEOUT_MS }) update { it.copy(requests = requestList()) }
                 val gone = members.filterValues { now - it.lastSeen > memberTimeoutMs }
                 if (gone.isNotEmpty()) {
@@ -286,7 +317,7 @@ internal class RoomSession(
         admit(id)
         addChat(ChatLine("", com.opentune.i18n.Tr.f("{0} joined", name), system = true))
         update { it.copy(members = memberList(), requests = requestList()) }
-        sendState()
+        sendState(full = true)
     }
 
     /** [id], dropped for silence, turned up again: back in, with the key and the state. */
@@ -297,7 +328,7 @@ internal class RoomSession(
         admit(id)
         addChat(ChatLine("", com.opentune.i18n.Tr.f("{0} is back", name), system = true))
         update { it.copy(members = memberList(), requests = requestList()) }
-        sendState()
+        sendState(full = true)
     }
 
     fun approve(id: String) {
@@ -326,7 +357,7 @@ internal class RoomSession(
         members.keys.forEach(::admit)
         addChat(ChatLine("", com.opentune.i18n.Tr.f("{0} was removed", m.name), system = true))
         update { it.copy(members = memberList()) }
-        sendState()
+        sendState(full = true)
     }
 
     fun setAskToJoin(on: Boolean) {
@@ -337,11 +368,33 @@ internal class RoomSession(
         if (!on) requests.entries.toList().forEach { (id, r) -> letIn(id, r.name, System.currentTimeMillis()) }
     }
 
-    private fun sendState() {
+    private fun sendState(full: Boolean = false) {
         val p = player
         val song = p.currentSong.value
-        val track = song?.let(Track::of)
-        val upcoming = p.upNext.value.take(10).mapNotNull { i -> p.queue.value.getOrNull(i)?.let(Track::of) }
+        val track = song?.let { Track.of(it, myName) }
+        // The queue says who put a song there only when someone did: added by hand,
+        // or picked to play now. What arrives on its own — the radio that follows a
+        // song played alone — belongs to no one and says nothing.
+        val upcoming = p.upNext.value.take(ROOM_QUEUE_SHOWN).mapNotNull { i ->
+            p.queue.value.getOrNull(i)?.let { Track.of(it, addedBy[it.videoId]) }
+        }
+        // Who added what only matters while the song is queued — but a mark can
+        // land a moment before the song does (the host's pick is noted on this
+        // phone and queued over the service), so a short grace keeps it from
+        // being pruned before the queue ever shows it.
+        if (addedAt.isNotEmpty()) {
+            val live = p.queue.value.mapTo(HashSet()) { it.videoId }
+            song?.let { live += it.videoId }
+            val now = System.currentTimeMillis()
+            addedAt.keys.retainAll { it in live || now - (addedAt[it] ?: 0L) < ADDED_GRACE_MS }
+            addedBy.keys.retainAll(addedAt.keys)
+        }
+        // The queue rides along only when it changed: a heartbeat repeating fifteen
+        // titles and covers, every two seconds, is most of the room's traffic. A
+        // [full] state — someone let in, rejoined or put out — carries it whatever
+        // it is, for whoever has just arrived and missed the last one.
+        val same = !full && upcoming == lastQueue
+        lastQueue = upcoming
         val s = Msg.State(
             seq = ++seq,
             host = myName,
@@ -350,13 +403,14 @@ internal class RoomSession(
             playing = p.playWhenReady.value && !p.isBuffering.value,
             pos = p.currentPositionMs(),
             at = System.currentTimeMillis(),
-            next = upcoming,
+            next = if (same) emptyList() else upcoming,
+            nextSame = same,
             members = memberList(),
             open = open,
         )
         lastSent = s
         lastSentLocal = System.currentTimeMillis()
-        update { it.copy(track = track, hostPrivate = s.private, open = open, members = s.members) }
+        update { it.copy(track = track, hostPrivate = s.private, open = open, members = s.members, queue = upcoming) }
         send(s)
     }
 
@@ -377,7 +431,7 @@ internal class RoomSession(
                 val member = members[from]
                 when {
                     // In already, and knocking again: it missed the key or the state.
-                    member != null -> { member.lastSeen = now; admit(from); sendState() }
+                    member != null -> { member.lastSeen = now; admit(from); sendState(full = true) }
                     from in dropped -> rejoin(from, name, now)
                     !askToJoin -> letIn(from, name, now)
                     else -> {
@@ -405,6 +459,7 @@ internal class RoomSession(
                 if (msg.action == "add" || (msg.action == "now" && !open)) {
                     val t = msg.track ?: return
                     t.station?.let(Radio::played)
+                    putAdded(t.id, who)
                     p.addToQueue(t.toSong())
                     addChat(ChatLine("", com.opentune.i18n.Tr.f("{0} added {1}", who, t.title), system = true))
                     return
@@ -413,6 +468,7 @@ internal class RoomSession(
                     // Guests may control playback: their pick starts for everyone.
                     val t = msg.track ?: return
                     t.station?.let(Radio::played)
+                    putAdded(t.id, who)
                     p.playNow(t.toSong())
                     addChat(ChatLine("", com.opentune.i18n.Tr.f("{0} played {1}", who, t.title), system = true))
                     return
@@ -424,11 +480,110 @@ internal class RoomSession(
                     "seek" -> p.seekTo(msg.pos)
                     "next" -> p.skipNext()
                     "prev" -> p.skipPrevious()
+                    "move" -> hostMove(msg.pos.toInt(), msg.to, who)
+                    "remove" -> msg.track?.let { hostRemove(it, who) }
                 }
             }
-            is Msg.Chat -> addChat(ChatLine(members[from]?.name ?: "Someone", msg.text.take(300), fromId = from))
+            is Msg.Chat -> {
+                typing(from, false)
+                addChat(ChatLine(members[from]?.name ?: "Someone", msg.text.take(300), fromId = from, sticker = msg.sticker, gif = msg.gif))
+            }
+            is Msg.Typing -> typing(from, msg.on)
             is Msg.Voice -> voiceIn(from, msg)
             else -> Unit
+        }
+    }
+
+    /**
+     * Moves the room's queue entry at [from] to [to] (both places among the
+     * songs to come, as the queue is shown), on the host, said as [who] in the
+     * chat. Room places are the upcoming list's indices, which is what the
+     * room's queue screen shows.
+     */
+    private fun hostMove(from: Int, to: Int, who: String) {
+        val p = player
+        val order = p.upNext.value
+        if (from !in order.indices || to !in order.indices || from == to) return
+        val queueFrom = order[from]
+        val title = p.queue.value.getOrNull(queueFrom)?.title ?: return
+        // The player's own move takes the index of the song and the index of the
+        // one it lands on, which is what the queue's own drag hands it (see
+        // queueDragMove); room places are those same places as shown.
+        p.moveQueueItem(queueFrom, order[to])
+        addChat(ChatLine("", com.opentune.i18n.Tr.f("{0} moved {1}", who, title), system = true))
+    }
+
+    /** Takes [track] out of the room's queue, on the host, said as [who] in the chat. */
+    private fun hostRemove(track: Track, who: String) {
+        val p = player
+        val at = p.upNext.value.firstOrNull { i -> p.queue.value.getOrNull(i)?.videoId == track.id } ?: return
+        addedAt.remove(track.id); addedBy.remove(track.id)
+        p.removeQueueItem(at)
+        addChat(ChatLine("", com.opentune.i18n.Tr.f("{0} removed {1}", who, track.title), system = true))
+    }
+
+    /** Moves the room's queue entry at [from] to [to], from the queue screen: the host does it, a guest asks. */
+    fun queueMove(from: Int, to: Int) {
+        if (hosting) hostMove(from, to, myName)
+        else if (state.value?.open == true) send(Msg.Ask("move", pos = from.toLong(), to = to))
+    }
+
+    /** Takes [track] out of the room's queue, from the queue screen: the host does it, a guest asks. */
+    fun queueRemove(track: Track) {
+        if (hosting) hostRemove(track, myName)
+        else if (state.value?.open == true) send(Msg.Ask("remove", track = track))
+    }
+
+    /** Notes [who] as the one who put [id] in the queue, fresh from now (see [ADDED_GRACE_MS]). */
+    private fun putAdded(id: String, who: String) {
+        addedBy[id] = who
+        addedAt[id] = System.currentTimeMillis()
+    }
+
+    /** The host's own add, from its song menus, kept with the room's own attribution. */
+    fun hostAdd(song: Song) {
+        putAdded(song.videoId, myName)
+        player.addToQueue(song)
+    }
+
+    /** The host's own play-next: [song] comes after what's playing, and says it was them. */
+    fun hostAddNext(song: Song) {
+        putAdded(song.videoId, myName)
+        player.playNext(song)
+    }
+
+    /**
+     * The host's own pick, played on this phone (an album, a playlist): the
+     * songs queue here as the host's doing, each of them saying so.
+     */
+    fun markMine(songs: List<Song>) {
+        if (!hosting) return
+        songs.forEach { putAdded(it.videoId, myName) }
+    }
+
+    /** Says this phone's writer is writing, or has stopped; shown to everyone as a sign under the chat. */
+    fun type(on: Boolean) {
+        if (roomKey == null) return
+        send(Msg.Typing(on))
+    }
+
+    // ---- who's writing ----
+
+    private val typingSeen = mutableMapOf<String, Long>()
+
+    /** Who's writing now, by member id; a sign gone quiet for a few seconds has stopped. */
+    private fun typing(from: String, on: Boolean) {
+        if (on) {
+            val at = System.currentTimeMillis()
+            typingSeen[from] = at
+            update { if (from in it.typing) it else it.copy(typing = it.typing + from) }
+            main.launch {
+                delay(TYPING_QUIET_MS)
+                if (typingSeen[from] == at) typing(from, false)
+            }
+        } else {
+            typingSeen.remove(from)
+            update { it.copy(typing = it.typing - from) }
         }
     }
 
@@ -511,24 +666,26 @@ internal class RoomSession(
                 if (hostKey == null) hostKey = from
                 if (from != hostKey) return
                 if ((last?.seq ?: -1) >= msg.seq) return
+                // A heartbeat that left the queue out carries the last state's queue.
+                val s = if (msg.nextSame) msg.copy(next = last?.next ?: emptyList()) else msg
                 val first = last == null
                 val before = last?.members?.map { it.id }?.toSet()
-                last = msg
+                last = s
                 lastAt = now
                 update {
                     it.copy(
-                        phase = Phase.Live, hostName = msg.host, members = withMe(msg.members), open = msg.open,
-                        track = msg.track, hostPrivate = msg.private,
+                        phase = Phase.Live, hostName = s.host, members = withMe(s.members), open = s.open,
+                        track = s.track, hostPrivate = s.private, queue = s.next,
                     )
                 }
-                if (first) addChat(ChatLine("", com.opentune.i18n.Tr.f("You joined {0}'s room", msg.host), system = true))
+                if (first) addChat(ChatLine("", com.opentune.i18n.Tr.f("You joined {0}'s room", s.host), system = true))
                 else if (before != null) {
                     // Comings and goings, from the host's list of who's in.
-                    msg.members.filter { it.id !in before && it.id != me }.forEach { addChat(ChatLine("", com.opentune.i18n.Tr.f("{0} joined", it.name), system = true)) }
-                    val now2 = msg.members.map { it.id }.toSet()
+                    s.members.filter { it.id !in before && it.id != me }.forEach { addChat(ChatLine("", com.opentune.i18n.Tr.f("{0} joined", it.name), system = true)) }
+                    val now2 = s.members.map { it.id }.toSet()
                     state.value?.members?.filter { it.id in before && it.id !in now2 && it.id != me }?.forEach { addChat(ChatLine("", com.opentune.i18n.Tr.f("{0} left", it.name), system = true)) }
                 }
-                follow(msg, fresh = true)
+                follow(s, fresh = true)
             }
             Msg.End -> if (from == hostKey) {
                 update { it.copy(phase = Phase.Ended, endedReason = com.opentune.i18n.Tr.f("{0} ended the room", it.hostName ?: com.opentune.i18n.Tr.t("The host"))) }
@@ -541,7 +698,11 @@ internal class RoomSession(
                     offset = clockOffset(msg.c, msg.h, now)
                 }
             }
-            is Msg.Chat -> addChat(ChatLine(nameOf(from), msg.text.take(300), fromId = from))
+            is Msg.Chat -> {
+                typing(from, false)
+                addChat(ChatLine(nameOf(from), msg.text.take(300), fromId = from, sticker = msg.sticker, gif = msg.gif))
+            }
+            is Msg.Typing -> typing(from, msg.on)
             is Msg.Voice -> voiceIn(from, msg)
             else -> Unit
         }
@@ -678,7 +839,7 @@ internal class RoomSession(
             return true
         }
         if (hosting) {
-            player.addToQueue(song)
+            hostAdd(song)
             return true
         }
         val r = state.value ?: return false
@@ -700,12 +861,27 @@ internal class RoomSession(
         return true
     }
 
-    fun say(text: String) {
+    /**
+     * A song picked to come next: the host's own play-next, done here and
+     * marked as its own; a guest's goes into the room's queue like any add.
+     * False when the song can't be shared and the caller should play it here.
+     */
+    fun suggestNext(song: Song): Boolean {
+        if (hosting) {
+            if (Track.of(song)?.id != song.videoId) return false
+            hostAddNext(song)
+            return true
+        }
+        return suggest(song)
+    }
+
+    /** Says [text], or a [sticker] as sent (see [Together]'s pack) or a GIF by [gif] URL, alone or with it. */
+    fun say(text: String, sticker: String? = null, gif: String? = null) {
         val t = text.trim().take(300)
-        if (t.isEmpty()) return
+        if (t.isEmpty() && sticker == null && gif == null) return
         if (roomKey == null) { notice("You can chat once you're let in"); return }
-        send(Msg.Chat(t))
-        addChat(ChatLine(myName, t, mine = true, fromId = me))
+        send(Msg.Chat(t, sticker, gif))
+        addChat(ChatLine(myName, t, mine = true, fromId = me, sticker = sticker, gif = gif))
     }
 
     private fun nameOf(id: String): String =

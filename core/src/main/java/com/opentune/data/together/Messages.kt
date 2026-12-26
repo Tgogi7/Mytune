@@ -18,14 +18,16 @@ data class Track(
     val album: String? = null,
     /** For a radio station, the station itself, since its stream isn't looked up by id. */
     val station: Radio.Station? = null,
+    /** Who put this song in the room's queue, by name; the host, for what it plays itself. */
+    val by: String? = null,
 ) {
     fun toSong() = Song(videoId = id, title = title, artist = artist, thumbnailUrl = thumb, durationText = length, albumName = album)
 
     companion object {
         /** The track for [song], or null for one only this phone can play (its own files, a private server). */
-        fun of(song: Song): Track? = when {
-            isYouTubeId(song.videoId) -> Track(song.videoId, song.title, song.artist, song.thumbnailUrl, song.durationText, song.albumName)
-            Radio.isRadio(song.videoId) -> Radio.station(song.videoId)?.let { Track(song.videoId, song.title, song.artist, song.thumbnailUrl, station = it) }
+        fun of(song: Song, by: String? = null): Track? = when {
+            isYouTubeId(song.videoId) -> Track(song.videoId, song.title, song.artist, song.thumbnailUrl, song.durationText, song.albumName, by = by)
+            Radio.isRadio(song.videoId) -> Radio.station(song.videoId)?.let { Track(song.videoId, song.title, song.artist, song.thumbnailUrl, station = it, by = by) }
             else -> null
         }
     }
@@ -58,6 +60,11 @@ sealed interface Msg {
         val pos: Long = 0,
         val at: Long = 0,
         val next: List<Track> = emptyList(),
+        /**
+         * The room's queue is the one the last state with [next] carried: left out of
+         * this one so a two-second heartbeat doesn't repeat every title and cover.
+         */
+        val nextSame: Boolean = false,
         val members: List<Member> = emptyList(),
         /** Guests may control playback, not only add songs. */
         val open: Boolean = false,
@@ -73,9 +80,19 @@ sealed interface Msg {
     @Serializable @SerialName("pong") data class Pong(val c: Long, val h: Long, val to: String) : Msg
 
     /** A guest asking the host to do something: play, pause, seek, next, previous or add. */
-    @Serializable @SerialName("ask") data class Ask(val action: String, val pos: Long = 0, val track: Track? = null) : Msg
+    @Serializable @SerialName("ask") data class Ask(val action: String, val pos: Long = 0, val track: Track? = null, /** For "move": where in the queue it goes. */ val to: Int = 0) : Msg
 
-    @Serializable @SerialName("chat") data class Chat(val text: String) : Msg
+    @Serializable @SerialName("chat")
+    data class Chat(
+        val text: String,
+        /** A sticker as sent, base64 of a small image (see [Together]'s sticker pack). */
+        val sticker: String? = null,
+        /** A GIF by its URL, not carried by the message. */
+        val gif: String? = null,
+    ) : Msg
+
+    /** Someone is writing, or has stopped; not kept, only shown. */
+    @Serializable @SerialName("typing") data class Typing(val on: Boolean) : Msg
 
     // ---- The lobby: sealed with the room code, so anyone with the code can knock. ----
 

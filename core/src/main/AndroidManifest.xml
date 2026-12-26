@@ -10,6 +10,9 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- The room's call: recording with the screen off needs a microphone service. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <application>
         <!-- WorkManager's foreground service, declared for the download jobs' type. -->
@@ -17,5 +20,16 @@
             android:name="androidx.work.impl.foreground.SystemForegroundService"
             android:foregroundServiceType="dataSync"
             tools:node="merge" />
+        <!-- Keeps the microphone, the relays and the CPU awake while the room's call runs. -->
+        <service
+            android:name="com.opentune.data.together.TogetherCallService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
+        <!-- Keeps the process — and with it the room's relays and chat — alive while a
+             room runs, screen off or not. The room itself lives in Together. -->
+        <service
+            android:name="com.opentune.data.together.TogetherRoomService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
     </application>
 </manifest>

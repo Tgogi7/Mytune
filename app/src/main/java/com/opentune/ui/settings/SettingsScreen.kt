@@ -32,6 +32,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -102,6 +104,7 @@ import com.opentune.data.settings.PageTransition
 import com.opentune.data.settings.PaletteStyleOption
 import com.opentune.data.settings.PlayerBackground
 import com.opentune.data.settings.PlayerStyle
+import com.opentune.data.settings.RadioMode
 import com.opentune.data.settings.Recommender
 import com.opentune.data.settings.SEED_COLORS
 import com.opentune.data.settings.ThemeMode
@@ -505,10 +508,77 @@ private fun place(sections: List<Section>): List<Placed> {
     return out
 }
 
+/**
+ * The phone's own volumes, in the app: the same sliders the volume keys and
+ * the sound settings offer, without leaving the room to reach them. The call
+ * stream is where the jam's voices play, and a room doesn't always bring the
+ * phone's own slider up when it's wanted.
+ */
+@Composable
+private fun SystemVolumeCard() {
+    val context = LocalContext.current
+    var open by remember { mutableStateOf(false) }
+    // The streams worth a slider: what this app plays, what the room says in
+    // it, and what the phone says for itself.
+    val streams = listOf(
+        Triple(android.media.AudioManager.STREAM_MUSIC, "Music and videos", AppIcons.VolumeUp),
+        Triple(android.media.AudioManager.STREAM_VOICE_CALL, "Calls and the room's voices", AppIcons.Call),
+        Triple(android.media.AudioManager.STREAM_RING, "Ring", AppIcons.NotificationsActive),
+        Triple(android.media.AudioManager.STREAM_NOTIFICATION, "Notifications", AppIcons.Notifications),
+    )
+    Row(
+        Modifier.fillMaxWidth().clickable { open = true },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text("System volume", style = MaterialTheme.typography.bodyLarge)
+            Text(
+                "Music, calls (the jam's voices), ring and notifications",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Icon(ImageVector.vectorResource(AppIcons.Tune), null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    if (open) {
+        FloatingDialog(
+            onDismissRequest = { open = false },
+            title = { Text("System volume") },
+            text = {
+                Column {
+                    streams.forEachIndexed { i, (stream, name, icon) ->
+                        val am = remember { context.getSystemService(android.media.AudioManager::class.java) }
+                        val max = remember(stream) { (am?.getStreamMaxVolume(stream) ?: 1).coerceAtLeast(1) }
+                        val level = remember(stream) { mutableStateOf((am?.getStreamVolume(stream) ?: 0).coerceIn(0, max)) }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(ImageVector.vectorResource(icon), null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Spacer(Modifier.width(12.dp))
+                            Text(name, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "${level.value}/${max}",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                        Slider(
+                            level.value / max.toFloat(),
+                            {
+                                level.value = (it * max + 0.5f).toInt().coerceIn(0, max)
+                                runCatching { am?.setStreamVolume(stream, level.value, 0) }
+                            },
+                        )
+                        if (i < streams.lastIndex) Spacer(Modifier.height(4.dp))
+                    }
+                }
+            },
+            confirmButton = { SheetButton("Close", onClick = { open = false }, closes = true) },
+        )
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun settingsSections(
-    onOpenEqualizer: () -> Unit,
+private fun settingsSections(    onOpenEqualizer: () -> Unit,
     onOpenReplay: () -> Unit,
     onOpenWrapped: () -> Unit,
     onSignIn: () -> Unit,
@@ -554,6 +624,7 @@ private fun settingsSections(
     var fontDialog by remember { mutableStateOf(false) }
     var languageDialog by remember { mutableStateOf(false) }
     var recommenderDialog by remember { mutableStateOf(false) }
+    var radioStyleDialog by remember { mutableStateOf(false) }
     var historyTargetDialog by remember { mutableStateOf(false) }
     var followedDialog by remember { mutableStateOf(false) }
     var hiddenDialog by remember { mutableStateOf(false) }
@@ -769,6 +840,16 @@ private fun settingsSections(
                 AppSettings.updatePlayback { it.copy(recommender = r) }
             },
             onDismiss = { recommenderDialog = false },
+        )
+    }
+    if (radioStyleDialog) {
+        ChoiceSheet(
+            title = "Radio style",
+            options = RadioMode.entries,
+            selected = pb.radioMode,
+            label = { "${it.label} · ${it.summary}" },
+            onSelect = { m -> AppSettings.updatePlayback { it.copy(radioMode = m) } },
+            onDismiss = { radioStyleDialog = false },
         )
     }
     if (controlStyleDialog && ui.playerStyle != PlayerStyle.APPLE_MUSIC) {
@@ -1142,6 +1223,12 @@ private fun settingsSections(
                 Entry("System audio effects", "dolby atmos soundalive equalizer device effects") {
                     ToggleRow("System audio effects", pb.systemEffects, { v -> AppSettings.updatePlayback { it.copy(systemEffects = v) } }, summary = "Lets your phone's sound effects process playback", icon = ImageVector.vectorResource(AppIcons.SurroundSound))
                 },
+                Entry("System volume", "volume slider streams music ring notification call media loud quiet levels control") {
+                    // The phone's own volumes, in here: the call one especially is
+                    // hard to reach while a room runs (Together.talkVolume, the
+                    // room's own voice volume, sits beside it in the room itself).
+                    SystemVolumeCard()
+                },
                 Entry("Background playback", "battery optimization doze killed stops samsung") {
                     val ignoring = remember { context.getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(context.packageName) == true }
                     NavRow(
@@ -1357,6 +1444,15 @@ private fun settingsSections(
                         summary = "Whose picks autoplay and Home recommendations use",
                         icon = ImageVector.vectorResource(AppIcons.AutoAwesome),
                         value = pb.recommender.label,
+                    )
+                },
+                Entry("Radio style", "radio similar balanced explore discovery autoplay variety familiar unknown artists next songs") {
+                    NavRow(
+                        "Radio style",
+                        { radioStyleDialog = true },
+                        summary = "How close autoplay keeps to what you were listening to",
+                        icon = ImageVector.vectorResource(AppIcons.Radio),
+                        value = pb.radioMode.label,
                     )
                 },
                 Entry("Sync listening history", "youtube account privacy sync spotify history") {

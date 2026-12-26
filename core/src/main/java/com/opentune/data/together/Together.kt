@@ -33,6 +33,8 @@ import kotlinx.serialization.json.put
  */
 object Together {
     const val KIND = 21420
+    /** How long after the app died a room is still worth rejoining by itself. */
+    private const val REJOIN_WITHIN_MS = 15 * 60_000L
     val RELAYS = listOf(
         "wss://relay.primal.net",
         "wss://relay.snort.social",
@@ -55,6 +57,10 @@ object Together {
         val fromId: String? = null,
         /** A voice note or a piece of talk, instead of text. */
         val voice: VoiceClip? = null,
+        /** A sticker as sent: base64 of a small image, from this phone's pack (see [Stickers]). */
+        val sticker: String? = null,
+        /** A GIF by its URL, carried by the message only as the link. */
+        val gif: String? = null,
     )
 
     /** A voice clip as it arrives: AAC frames with the codec's setup, see [VoiceFrames]. */
@@ -72,6 +78,10 @@ object Together {
         val chat: List<ChatLine> = emptyList(),
         val track: Track? = null,
         val hostPrivate: Boolean = false,
+        /** The room's queue, as everyone sees it: what's to come, each with who put it there. */
+        val queue: List<Track> = emptyList(),
+        /** Member ids of the people writing right now. */
+        val typing: List<String> = emptyList(),
         /** A guest who paused for themselves; the room plays on without them. */
         val holding: Boolean = false,
         val endedReason: String? = null,
@@ -103,9 +113,10 @@ object Together {
     val notices: SharedFlow<String> = _notices.asSharedFlow()
 
     private val main by lazy { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate) }
-    private var player: RoomPlayer? = null
     private var session: RoomSession? = null
     private var prefs: android.content.SharedPreferences? = null
+    private var conn: com.opentune.playback.PlayerConnection? = null
+    private var connPlayer: ConnectionPlayer? = null
 
     private var appContext: Context? = null
 
@@ -114,6 +125,29 @@ object Together {
         prefs = context.getSharedPreferences("together", Context.MODE_PRIVATE)
         _picksPlayNow.value = prefs?.getBoolean("picks_play_now", false) ?: false
         _talkMuted.value = prefs?.getBoolean("talk_muted", false) ?: false
+        _talkVolume.value = prefs?.getFloat("talk_volume", 1f) ?: 1f
+        _micGain.value = prefs?.getFloat("mic_gain", 1.5f) ?: 1.5f
+        // A room this phone was in when the app was killed comes back by
+        // itself: whoever's still there shouldn't wait for a re-invite, and
+        // the chat comes back with it. Hosts start rooms; a killed host's
+        // room ended, so only guests return.
+        rejoinIfRecent()
+    }
+
+    /**
+     * This room's own line to the player service. A room used to share the
+     * main screen's connection, and to die with it — the screen closed for
+     * the night and the phone fell out of the room, music and all. A room now
+     * holds its own, so it outlives every screen and lasts as long as the
+     * app's process does.
+     */
+    private fun roomPlayer(): ConnectionPlayer {
+        connPlayer?.let { return it }
+        val c = com.opentune.playback.PlayerConnection(appContext ?: error("Together not initialised"))
+        connPlayer = ConnectionPlayer(c)
+        conn = c
+        main.launch { c.connect() }
+        return connPlayer!!
     }
 
     /** Whether people who knock wait for approval in rooms this phone hosts. */
@@ -143,6 +177,24 @@ object Together {
         _talkMuted.value = on
         prefs?.edit { putBoolean("talk_muted", on) }
         if (on) voicePlayer?.stop()
+    }
+
+    private val _talkVolume = MutableStateFlow(1f)
+    /** How loud the room's voices are played: 1 is the system's call volume, 2 twice it, 0 nothing at all. */
+    val talkVolume: StateFlow<Float> = _talkVolume.asStateFlow()
+
+    fun setTalkVolume(volume: Float) {
+        _talkVolume.value = volume.coerceIn(0f, 2f)
+        prefs?.edit { putFloat("talk_volume", _talkVolume.value) }
+    }
+
+    private val _micGain = MutableStateFlow(1.5f)
+    /** How much this phone's own voice is turned up before it's sent: quiet mics get a hand. */
+    val micGain: StateFlow<Float> = _micGain.asStateFlow()
+
+    fun setMicGain(gain: Float) {
+        _micGain.value = gain.coerceIn(0.5f, 3f)
+        prefs?.edit { putFloat("mic_gain", _micGain.value) }
     }
 
     private val _recording = MutableStateFlow<Boolean?>(null)
@@ -221,6 +273,9 @@ object Together {
         if (!r.start()) { notice("Couldn't use the microphone"); return false }
         recorder = r
         _inCall.value = true
+        // With the screen off the system only lets a microphone service keep
+        // listening: started now, from the screen the call was joined on.
+        appContext?.let(TogetherCallService::start)
         return true
     }
 
@@ -235,6 +290,7 @@ object Together {
         _speaking.value = false
         recorder?.stop()
         recorder = null
+        appContext?.let(TogetherCallService::stop)
     }
 
     private fun newClipId() = java.util.UUID.randomUUID().toString().take(12)
@@ -252,16 +308,6 @@ object Together {
     fun setPicksPlayNow(on: Boolean) {
         _picksPlayNow.value = on
         prefs?.edit { putBoolean("picks_play_now", on) }
-    }
-
-    fun attach(connection: PlayerConnection) {
-        player = ConnectionPlayer(connection)
-    }
-
-    /** Leaves any room and lets go of the player, when the screen that owns it goes away. */
-    fun detach() {
-        leave()
-        player = null
     }
 
     /** The name last used in a room, to fill in next time. */
@@ -286,14 +332,44 @@ object Together {
         val clean = name.trim().take(30).ifBlank { "Someone" }
         savedName = clean
         _room.value = Room(code, hosting, clean)
-        val p = player ?: return
+        val p = roomPlayer()
+        // A room is remembered, so the app being killed doesn't end it: the
+        // next start rejoins on its own (see [rejoinIfRecent]).
+        prefs?.edit {
+            putString("last_code", code.raw)
+            putString("last_name", clean)
+            putBoolean("last_hosting", hosting)
+            putLong("last_at", System.currentTimeMillis())
+        }
+        // Keeps the process — and with it the room — alive with the screen off.
+        TogetherRoomService.start(appContext)
         val filter = buildJsonObject {
             put("kinds", JsonArray(listOf(JsonPrimitive(KIND))))
             put("#t", JsonArray(listOf(JsonPrimitive(code.tag))))
             put("since", System.currentTimeMillis() / 1000 - 10)
         }
         val talk = TalkSink { id, _, cfg, frames, done -> if (!_talkMuted.value) voicePlayer?.talk(id, cfg, frames, done) }
-        session = RoomSession(code, clean, hosting, p, RelayPool(RELAYS, filter), _room, ::notice, main, askToJoin, talk).also { it.start() }
+        session = RoomSession(code, clean, hosting, p, RelayPool(RELAYS, filter), _room, ::notice, main, askToJoin, talk, chatLog = RoomChatLog(appContext!!, code.tag)).also { it.start() }
+    }
+
+    /** A room still worth rejoining, if it was left under a quarter of an hour ago (and isn't over): joins again. */
+    private fun rejoinIfRecent() {
+        val s = prefs ?: return
+        if (session != null || _room.value != null) return
+        if (s.getBoolean("last_hosting", true)) return // a host's room ended when its phone did
+        val at = s.getLong("last_at", 0L)
+        if (at == 0L || System.currentTimeMillis() - at > REJOIN_WITHIN_MS) return
+        val code = RoomCode.parse(s.getString("last_code", null)) ?: return
+        val name = s.getString("last_name", null) ?: return
+        join(code, name)
+        // If nobody's home any more — the room died while this phone was away —
+        // stop knocking after a while, rather than holding the process for a
+        // host that isn't coming back.
+        main.launch {
+            kotlinx.coroutines.delay(90_000)
+            val r = _room.value ?: return@launch
+            if (r.phase != Phase.Live) leave()
+        }
     }
 
     fun leave() {
@@ -303,17 +379,40 @@ object Together {
         session?.stop(saying = true)
         session = null
         _room.value = null
+        // Left on purpose: nothing to come back to.
+        prefs?.edit { remove("last_code"); remove("last_name"); remove("last_hosting"); remove("last_at") }
+        TogetherRoomService.stop(appContext)
+        // The room's line to the player goes with it; a next room opens its own.
+        connPlayer = null
+        conn?.disconnect()
+        conn = null
     }
 
     fun setOpen(open: Boolean) = session?.setOpen(open)
 
-    fun say(text: String) = session?.say(text)
+    /** Says [text] to the room, or a [sticker] (as sent, see [Stickers.bytes]) or a GIF by [gif] URL. */
+    fun say(text: String, sticker: String? = null, gif: String? = null) = session?.say(text, sticker, gif)
+
+    /** Moves the room's queue entry at [from] to [to], as the queue is shown. */
+    fun moveSong(from: Int, to: Int) = session?.queueMove(from, to)
+
+    /** Takes [track] out of the room's queue. */
+    fun removeSong(track: Track) = session?.queueRemove(track)
+
+    /** Says this phone's writer is writing in the chat, or has stopped. */
+    fun type(on: Boolean) = session?.type(on)
 
     /**
      * Adds [song] to the room's queue: straight in for the host, as a request
      * for a guest; or, for a guest who chose [picksPlayNow], plays it for everyone.
      */
     fun suggest(song: Song): Boolean = session?.suggest(song, now = _picksPlayNow.value) ?: false
+
+    /** Like [suggest], but the host's copy goes in next rather than last. */
+    fun suggestNext(song: Song): Boolean = session?.suggestNext(song) ?: false
+
+    /** Marks [songs] as the host's own pick, played on this phone (see [RoomSession.markMine]). */
+    fun markMine(songs: List<Song>) = session?.markMine(songs)
 
     /**
      * For a guest following a room, sends [control] to the host instead of

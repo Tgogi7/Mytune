@@ -478,6 +478,8 @@ data class PlaybackSettings(
     val songsOnly: Boolean = true,
     /** Whose suggestions autoplay and Home's "Because you played" follow. */
     val recommender: Recommender = Recommender.YOUTUBE,
+    /** How firmly autoplay's radio keeps to what the queue was already playing; see [RadioMode]. */
+    val radioMode: RadioMode = RadioMode.SIMILAR,
     val listeningHistoryTarget: com.opentune.data.history.ListeningHistoryTarget = com.opentune.data.history.ListeningHistoryTarget.YOUTUBE_MUSIC,
     val pauseListeningHistory: Boolean = false,
     /** Listens made in YouTube Music or other apps on the account come into OpenTune's history. */
@@ -1039,6 +1041,19 @@ enum class Recommender(val label: String, val summary: String) {
     YOUTUBE("YouTube Music", "YouTube Music's own radio for the last song"),
     SPOTIFY("Spotify", "Spotify's song radio, personalized when connected. Keeps Spotify's picks and order; no YouTube recommendation fallback"),
     JIOSAAVN("JioSaavn", "JioSaavn's picks after the last song, strong on Indian music, found on YouTube Music"),
+}
+
+/**
+ * How firmly autoplay keeps to what the queue was already playing. Similar bases
+ * the radio on the last song alone and never puts unknown artists ahead of
+ * familiar ones, so the queue carries on in the same vein; Explore widens both,
+ * for a listener who wants to be shown things. Balanced is how it always was.
+ */
+@Serializable
+enum class RadioMode(val label: String, val summary: String) {
+    SIMILAR("Similar", "Only the last song's own radio; like it first, nothing unfamiliar ahead of it"),
+    BALANCED("Balanced", "The last few songs' radios blended, some new artists mixed in"),
+    EXPLORE("Explore", "Blends wider, leaning into artists you haven't played yet"),
 }
 
 /** How the player's back, play/pause and forward buttons look and move. */

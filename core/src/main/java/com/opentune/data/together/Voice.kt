@@ -145,6 +145,23 @@ class VoiceRecorder(
         running = false
     }
 
+    /**
+     * Turns [pcm]'s first [bytes] up by the room's microphone gain
+     * ([Together.micGain]): a quiet mic, or one an echo canceller has tamed
+     * into a whisper, gets a hand before it's sent. Nothing is done at 1;
+     * past that, loud bits are held rather than cracked.
+     */
+    private fun gain(pcm: ByteArray, bytes: Int) {
+        val g = Together.micGain.value
+        if (g == 1f) return
+        for (i in 0 until bytes / 2) {
+            val v = ((pcm[2 * i + 1].toInt() shl 8) or (pcm[2 * i].toInt() and 0xFF)).toShort() * g
+            val c = v.coerceIn(-32768f, 32767f).toInt()
+            pcm[2 * i] = (c and 0xFF).toByte()
+            pcm[2 * i + 1] = ((c shr 8) and 0xFF).toByte()
+        }
+    }
+
     private fun encode(record: AudioRecord, codec: MediaCodec) {
         val info = MediaCodec.BufferInfo()
         val pcm = ByteArray(FRAME_SAMPLES * 2)
@@ -155,7 +172,9 @@ class VoiceRecorder(
         var samplesIn = 0L
         var eosQueued = false
         var done = false
-        val framesPerPiece = RATE / FRAME_SAMPLES // about a second
+        // A call's pieces are twice as long: half the messages, half the signing and
+        // relaying, for speech a listener a second behind can't hear the join in anyway.
+        val framesPerPiece = if (gate) RATE * 2 / FRAME_SAMPLES else RATE / FRAME_SAMPLES // about a second, or two in a call
         // For a call: which frames are speech, in the order they went in.
         val speech = SpeechGate()
         val voiced = ArrayDeque<Boolean>()
@@ -178,6 +197,9 @@ class VoiceRecorder(
                     } else {
                         val n = record.read(pcm, 0, minOf(pcm.size, buf.capacity()))
                         if (n > 0) {
+                            // The microphone's own level, raised before encoding: what goes out
+                            // is what people hear, so the gate below judges it too.
+                            gain(pcm, n)
                             buf.clear(); buf.put(pcm, 0, n)
                             codec.queueInputBuffer(inIndex, 0, n, samplesIn * 1_000_000 / RATE, 0)
                             samplesIn += n / 2
@@ -314,12 +336,24 @@ class VoicePlayer(context: Context) {
         current?.stopped = true
     }
 
+    /** [pcm]'s samples, all of them, turned up to [volume] and held at the top rather than cracked. */
+    private fun boost(pcm: ByteArray, volume: Float) {
+        for (i in pcm.indices step 2) {
+            val v = ((pcm[i + 1].toInt() shl 8) or (pcm[i].toInt() and 0xFF)).toShort() * volume
+            val c = v.coerceIn(-32768f, 32767f).toInt()
+            pcm[i] = (c and 0xFF).toByte()
+            pcm[i + 1] = ((c shr 8) and 0xFF).toByte()
+        }
+    }
+
     private fun decode(job: Job) {
         focus.take()
         val format = MediaFormat.createAudioFormat(MIME, RATE, 1).apply { setByteBuffer("csd-0", ByteBuffer.wrap(job.cfg)) }
         val codec = MediaCodec.createDecoderByType(MIME).apply { configure(format, null, null, 0); start() }
         val track = AudioTrack.Builder()
-            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+            // Voice at the call volume, not the music's: people talk over the music,
+            // which stays at its own level, so neither has to follow the other.
+            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
             .setAudioFormat(AudioFormat.Builder().setSampleRate(RATE).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
             .setBufferSizeInBytes(AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT) * 4)
             .setTransferMode(AudioTrack.MODE_STREAM)
@@ -330,8 +364,17 @@ class VoicePlayer(context: Context) {
         val frames = ArrayDeque<ByteArray>()
         var inputDone = false
         var waitedMs = 0L
+        var lastVolume = -1f
         try {
             while (!job.stopped) {
+                // The room's voice volume, followed as it's changed (see [Together.talkVolume]):
+                // up to the system's call volume it's the track's own level; past that, the
+                // samples themselves are turned up, held at the top rather than cracked.
+                val volume = Together.talkVolume.value
+                if (volume != lastVolume) {
+                    track.setVolume(volume.coerceAtMost(1f))
+                    lastVolume = volume
+                }
                 if (frames.isEmpty() && !inputDone) {
                     val piece = job.pieces.poll(100, TimeUnit.MILLISECONDS)
                     if (piece != null) { frames.addAll(piece); waitedMs = 0 } else {
@@ -358,7 +401,10 @@ class VoicePlayer(context: Context) {
                     val out = codec.getOutputBuffer(outIndex)!!
                     val pcm = ByteArray(info.size).also { out.position(info.offset); out.get(it) }
                     codec.releaseOutputBuffer(outIndex, false)
-                    if (pcm.isNotEmpty()) track.write(pcm, 0, pcm.size)
+                    if (pcm.isNotEmpty()) {
+                        if (volume > 1f) boost(pcm, volume)
+                        track.write(pcm, 0, pcm.size)
+                    }
                     if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
                 }
             }
@@ -374,12 +420,14 @@ class VoicePlayer(context: Context) {
 
 /**
  * Ducks other audio (the music) while a voice records or plays. Counted, so
- * the music comes back only when the last voice playing has finished.
+ * the music comes back only when the last voice playing has finished. Asked
+ * as a call: ducking stays (the music gives way to whoever talks) while the
+ * voice itself plays at the call volume.
  */
 private class Focus(context: Context) {
     private val am = context.getSystemService(AudioManager::class.java)
     private val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-        .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+        .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
         .build()
     private var users = 0
 

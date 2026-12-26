@@ -121,6 +121,12 @@ class PlaybackService : MediaLibraryService() {
     private var radioSeed: String? = null
     /** The radio job is waiting before its next round, so a connection coming back can start it at once. */
     private var radioWaiting = false
+    /**
+     * The last picks a radio round added, which the next round asks as well: a song's mix never
+     * changes, so a radio that only ever asked about one song served the same ten next songs
+     * forever. Cleared whenever the queue is replaced or the radio settings change.
+     */
+    private var recentRadio: List<Song> = emptyList()
 
     /** Seeds whose radio added nothing new; asking again would only repeat that. */
     private val exhaustedSeeds = mutableSetOf<String>()
@@ -571,9 +577,10 @@ class PlaybackService : MediaLibraryService() {
         // Turning autoplay back on near the end of the queue should fetch now,
         // not at the next track change.
         scope.launch {
-            AppSettings.playback.map { it.autoplay to it.recommender }.distinctUntilChanged().collect {
+            AppSettings.playback.map { Triple(it.autoplay, it.recommender, it.radioMode) }.distinctUntilChanged().collect {
                 radioJob?.cancel()
                 radioSeed = null
+                recentRadio = emptyList()
                 exhaustedSeeds.clear()
                 extendQueueIfNeeded()
             }
@@ -1913,7 +1920,8 @@ class PlaybackService : MediaLibraryService() {
             // A moment for the skip to join the session (see learnFromListen).
             delay(STEER_AFTER_MS)
             val order = withContext(Dispatchers.Default) {
-                QueueEngine.steer(tail, com.opentune.data.reco.TasteModel.Taste.now(records, liked), head.takeLast(QueueEngine.ARTIST_GAP))
+                val mode = AppSettings.playback.value.radioMode
+                QueueEngine.steer(tail, com.opentune.data.reco.TasteModel.Taste.now(records, liked), head.takeLast(QueueEngine.ARTIST_GAP), discovery = mode.discovery())
             } ?: return@launch
             val ids = tail.map { it.videoId }
             if (player.mediaItemCount != from + ids.size || (from until player.mediaItemCount).map { player.getMediaItemAt(it).mediaId } != ids) return@launch
@@ -3655,6 +3663,8 @@ class PlaybackService : MediaLibraryService() {
 
         // A request for an older seed is answering a queue that no longer exists.
         radioJob?.cancel()
+        // A new last song is a new radio: the last one's rotation picks don't belong to it.
+        if (radioSeed != seed) recentRadio = emptyList()
         radioSeed = seed
         radioJob = scope.launch {
             // A song started on its own asks for radio while its own stream is
@@ -3664,17 +3674,24 @@ class PlaybackService : MediaLibraryService() {
             // artists, are asked for too, so what comes next follows the whole
             // queue rather than only its last song.
             val engine = AppSettings.playback.value.recommender
+            val mode = AppSettings.playback.value.radioMode
             val queue = (0 until player.mediaItemCount).map { player.getMediaItemAt(it).toSong() }
             // What the listener let play this session leads over what they skipped (see QueueEngine.seeds).
-            val picked = if (Subsonic.isSubsonic(seed)) emptyList() else QueueEngine.seeds(queue, com.opentune.data.reco.ListeningSession.snapshot()) { s ->
+            val picked = if (Subsonic.isSubsonic(seed)) emptyList() else QueueEngine.seeds(queue, com.opentune.data.reco.ListeningSession.snapshot(), { s ->
                 isYouTubeId(s.videoId) && !Podcasts.isEpisode(s.videoId)
-            }
+            }, similar = mode == com.opentune.data.settings.RadioMode.SIMILAR)
             val seeds = (if (picked.any { it.videoId == seed }) picked else listOf(seedItem.toSong()) + picked)
                 .distinctBy { it.videoId }.take(Autoplay.MAX_SEEDS)
+            // A radio serves the same mix to the same song, forever: the queue it grows has to
+            // be asked about its own new songs, or the "next" list never changes. So the picks
+            // the last round added (see [recentRadio]) are asked too, and the pool widens with
+            // every round, the way a station carries on from what it just played.
+            val rotation = recentRadio.filter { pickedSong -> pickedSong.videoId != seed && seeds.none { it.videoId == pickedSong.videoId } }.take(2)
+            val askSeeds = (seeds + rotation).distinctBy { it.videoId }
             val queuedAtStart = queue.mapTo(HashSet()) { it.videoId }
             fun usable(song: Song): Boolean = song.videoId !in queuedAtStart &&
                     !LibraryStore.isDisliked(song.videoId) && !LibraryStore.hidden.value.hides(song.videoId, song.artist)
-            fun ask() = seeds.mapIndexed { index, song ->
+            fun ask() = askSeeds.mapIndexed { index, song ->
                 async {
                     var answer = emptyList<Song>()
                     val waits = if (index == 0) RADIO_RETRY_MS else longArrayOf(0)
@@ -3730,7 +3747,10 @@ class PlaybackService : MediaLibraryService() {
             val likedSongs = LibraryStore.liked.value
             val blended = Autoplay.blend(ready, queue)
             val radio = withContext(Dispatchers.Default) {
-                QueueEngine.upNext(blended, com.opentune.data.reco.TasteModel.Taste.now(records, likedSongs), queue.takeLast(QueueEngine.ARTIST_GAP))
+                QueueEngine.upNext(
+                    blended, com.opentune.data.reco.TasteModel.Taste.now(records, likedSongs), queue.takeLast(QueueEngine.ARTIST_GAP),
+                    discovery = mode.discovery(), salt = System.currentTimeMillis(),
+                )
             }
             if (!radioWanted(player) || AppSettings.playback.value.recommender != engine ||
                 player.repeatMode != Player.REPEAT_MODE_OFF) return@launch
@@ -3765,6 +3785,8 @@ class PlaybackService : MediaLibraryService() {
                 exhaustedSeeds += seed
                 return@launch
             }
+            // What this round added is what the next round asks about (see the rotation above).
+            recentRadio = additions.take(3)
             val ended = player.playbackState == Player.STATE_ENDED
             player.addMediaItems(additions.map { it.copy(queueTier = QueueTier.AUTOPLAY).toMediaItem() })
             // The song finished before the next ones came; carry on into them.

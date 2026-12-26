@@ -136,7 +136,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     val lyrics = _lyrics.asStateFlow()
 
     init {
-        Together.attach(player)
+        // A room holds its own line to the player (Together.roomPlayer), so it
+        // outlives this screen's connection and isn't taken down with it.
         com.opentune.data.connect.Connect.qualityLabel = {
             com.opentune.data.NerdStats.playbackSource.value
                 ?.takeIf { it.mediaId == player.currentSong.value?.videoId }
@@ -353,6 +354,19 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     /** In someone else's room, picking a song sends it to the room rather than playing it here. */
     private fun toRoom(song: Song?): Boolean = song != null && Together.room.value?.following == true && Together.suggest(song)
 
+    /** This phone is hosting a room: its own picks say so in the room's queue. */
+    private val hostingRoom get() = Together.room.value?.hosting == true
+
+    /**
+     * The host's own add from its song menus: added by the room itself, so the
+     * queue everyone sees says it was the host's doing rather than arriving
+     * unmarked by the player behind the room's back.
+     */
+    private fun hostAdd(song: Song?): Boolean = song != null && hostingRoom && Together.suggest(song)
+
+    /** The host's own play-next, like [hostAdd]: into the room's queue, marked, right after what's playing. */
+    private fun hostAddNext(song: Song?): Boolean = song != null && hostingRoom && Together.suggestNext(song)
+
     /** With "Play on the device you control" on (see [Connect.sendPicks]): [send] puts it on the device playing; false otherwise. */
     private inline fun remotePick(send: () -> Boolean): Boolean = Connect.sendPicks.value && send()
 
@@ -361,6 +375,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun playVideo(song: Song, source: String? = null): Boolean = !toRoom(song) && player.playVideo(song, source)
     fun playAll(songs: List<Song>, startIndex: Int = 0, shuffle: Boolean = false, source: String? = null, fromList: Boolean = true) {
         if (toRoom(songs.getOrNull(if (shuffle) 0 else startIndex))) return
+        // The host's own album or list: every song of it is its pick, and the room's queue says so.
+        if (hostingRoom) Together.markMine(songs)
         val remote = remotePick { if (shuffle) Connect.playOnRemote(songs.shuffled(), 0) else Connect.playOnRemote(songs, startIndex) }
         if (!remote) player.playAll(songs, startIndex, shuffle, source, fromList = fromList)
     }
@@ -368,8 +384,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun smartShuffle(songs: List<Song>, source: String? = null) {
         if (!toRoom(songs.firstOrNull()) && !remotePick { Connect.playOnRemote(songs.shuffled(), 0) }) player.playAll(songs, 0, shuffle = true, source = source, smart = true)
     }
-    fun playNext(song: Song) { if (!toRoom(song) && !remotePick { Connect.playNextOnRemote(listOf(song)) }) player.playNext(song) }
-    fun addToQueue(song: Song) { if (!toRoom(song) && !remotePick { Connect.addToQueueOnRemote(listOf(song)) }) player.addToQueue(song) }
+    fun playNext(song: Song) { if (!hostAddNext(song) && !toRoom(song) && !remotePick { Connect.playNextOnRemote(listOf(song)) }) player.playNext(song) }
+    fun addToQueue(song: Song) { if (!hostAdd(song) && !toRoom(song) && !remotePick { Connect.addToQueueOnRemote(listOf(song)) }) player.addToQueue(song) }
     // While another of the person's devices plays, these act on it (see Connect);
     // in someone else's room they go to the host instead (see Together.intercept).
     fun togglePlayPause() { if (!Connect.togglePlayPause() && !Together.intercept(Together.Control.PlayPause)) player.togglePlayPause() }
@@ -420,8 +436,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             player.restoreUpcoming(cleared)
         }
     }
-    /** A song on its own; the service follows it with radio. */
-    fun startRadio(song: Song) { if (!toRoom(song) && !remotePick { Connect.playOnRemote(listOf(song), 0) }) player.play(song, com.opentune.i18n.Tr.f("{0} radio", song.title)) }
+    /** A song on its own; the service follows it with radio. Starting one on purpose replaces the queue, so the station is what plays next. */
+    fun startRadio(song: Song) { if (!toRoom(song) && !remotePick { Connect.playOnRemote(listOf(song), 0) }) player.play(song, com.opentune.i18n.Tr.f("{0} radio", song.title), replaceQueue = true) }
     fun seekTo(positionMs: Long) { if (!Connect.seekTo(positionMs) && !Together.intercept(Together.Control.Seek(positionMs))) player.seekTo(positionMs) }
     fun positionMs(): Long = remote.value?.let { far ->
         // Counted on from its last report, never past the song's end while the next report is on its way.
@@ -431,7 +447,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun bufferedPositionMs(): Long = player.bufferedPositionMs()
 
     override fun onCleared() {
-        Together.detach()
+        // A room isn't taken down with this screen: it lives on its own line
+        // to the player (Together.roomPlayer) until it's left on purpose.
         Connect.detach()
         player.disconnect()
         super.onCleared()

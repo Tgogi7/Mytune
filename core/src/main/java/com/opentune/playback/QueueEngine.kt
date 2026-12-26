@@ -6,6 +6,7 @@ import com.opentune.data.reco.ListenerProfile
 import com.opentune.data.reco.ListeningSession
 import com.opentune.data.reco.SongTraits
 import com.opentune.data.reco.TasteModel
+import com.opentune.data.settings.RadioMode
 import kotlin.random.Random
 
 /**
@@ -35,12 +36,16 @@ object QueueEngine {
     /**
      * AutoPlay's songs in the order to play them: [candidates] in the radios' blended order,
      * scored with [taste], then laid out by [sequence]. [before] is the queue they follow, whose
-     * last few artists count for the spacing.
+     * last few artists count for the spacing. [discovery] overrides how much the order leans
+     * into new artists (null: the session's own reading); [salt], when not 0, nudges each song
+     * a hair up or down, so the same radio asked again a minute later isn't the same list.
      */
-    fun upNext(candidates: List<Song>, taste: TasteModel.Taste, before: List<Song> = emptyList()): List<Song> {
+    fun upNext(candidates: List<Song>, taste: TasteModel.Taste, before: List<Song> = emptyList(), discovery: Double? = null, salt: Long = 0): List<Song> {
         if (candidates.size <= 1) return candidates
-        val scored = candidates.withIndex().map { (i, s) -> s to TasteModel.score(s, 1.0 - i.toDouble() / candidates.size, taste) }
-        return sequence(scored, before, taste.profile::knows, taste.session.discoveryShare(), { taste.profile.traits(it.videoId) }, TasteModel.smoothness())
+        val scored = candidates.withIndex().map { (i, s) ->
+            s to TasteModel.score(s, 1.0 - i.toDouble() / candidates.size, taste) + if (salt != 0L) jitter(s.videoId, salt) else 0.0
+        }
+        return sequence(scored, before, taste.profile::knows, discovery ?: taste.session.discoveryShare(), { taste.profile.traits(it.videoId) }, TasteModel.smoothness())
     }
 
     /**
@@ -98,8 +103,8 @@ object QueueEngine {
      * skipped in a row, the last song they played through leads instead, so the radio turns
      * back towards what they wanted.
      */
-    fun seeds(queue: List<Song>, session: ListeningSession.Snapshot, usable: (Song) -> Boolean): List<Song> {
-        val base = Autoplay.seeds(queue, usable)
+    fun seeds(queue: List<Song>, session: ListeningSession.Snapshot, usable: (Song) -> Boolean, similar: Boolean = false): List<Song> {
+        val base = Autoplay.seeds(queue, usable, similar)
         if (base.isEmpty() || session.events.isEmpty()) return base
         val last = base.first()
         val liked = session.playedThrough.filter(usable)
@@ -118,13 +123,13 @@ object QueueEngine {
      * listener just did taken in. Other songs keep their places; AutoPlay's take the places
      * AutoPlay's had. Null when nothing would move.
      */
-    fun steer(upcoming: List<Song>, taste: TasteModel.Taste, before: List<Song>): List<Song>? {
+    fun steer(upcoming: List<Song>, taste: TasteModel.Taste, before: List<Song>, discovery: Double? = null): List<Song>? {
         // Smart shuffle's picks stay by the songs they were picked for.
         val slots = upcoming.indices.filter { upcoming[it].queueTier == QueueTier.AUTOPLAY && !upcoming[it].smartShuffle }
         if (slots.size < 2) return null
         val auto = slots.map { upcoming[it] }
         val scored = auto.withIndex().map { (i, s) -> s to TasteModel.score(s, 1.0 - i.toDouble() / auto.size, taste) }
-        val order = sequence(scored, before, taste.profile::knows, taste.session.discoveryShare(), { taste.profile.traits(it.videoId) }, TasteModel.smoothness())
+        val order = sequence(scored, before, taste.profile::knows, discovery ?: taste.session.discoveryShare(), { taste.profile.traits(it.videoId) }, TasteModel.smoothness())
         if (order.map { it.videoId } == auto.map { it.videoId }) return null
         val out = upcoming.toMutableList()
         slots.forEachIndexed { k, at -> out[at] = order[k] }
@@ -219,6 +224,34 @@ object QueueEngine {
     /** Rougher than this, a step is worth easing in a shuffle. */
     private const val JARRING = 0.55
 
+    /**
+     * A nudge within [JITTER] either way for a song, settled by its id and [salt]: enough to
+     * part two candidates the model reads as equals, so the same radio asked twice doesn't lay
+     * out the same ten songs in the same order, without ever carrying a song past a clearly
+     * better one.
+     */
+    private fun jitter(videoId: String, salt: Long): Double {
+        var h = videoId.hashCode().toLong() xor salt
+        h = h * -0x61c8864680b583ebL // 0x9e3779b97f4a7c15, the golden-ratio multiplier
+        h = h xor (h ushr 32)
+        h *= -0x61c8864680b583ebL
+        h = h xor (h ushr 29)
+        return (h ushr 11) / 9007199254740992.0 * 2 * JITTER - JITTER
+    }
+
+    private const val JITTER = 0.015
+
     private fun artistOf(song: Song) = ListeningSession.artistKey(song.artist).ifEmpty { "#" + song.videoId }
     private fun albumOf(song: Song) = (song.albumId ?: song.albumName?.lowercase())?.takeIf { it.isNotBlank() }
+}
+
+/**
+ * How much of AutoPlay's order leans into new artists under [mode]: none in Similar, where
+ * an unfamiliar song never overtakes a familiar one, the session's own reading in Balanced,
+ * and at least two in five in Explore, for a listener who wants to be shown things.
+ */
+fun RadioMode.discovery(): Double = when (this) {
+    RadioMode.SIMILAR -> 0.0
+    RadioMode.BALANCED -> ListeningSession.snapshot().discoveryShare()
+    RadioMode.EXPLORE -> maxOf(0.4, ListeningSession.snapshot().discoveryShare())
 }

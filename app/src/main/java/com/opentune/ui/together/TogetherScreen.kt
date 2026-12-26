@@ -39,6 +39,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -69,6 +70,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
 import com.opentune.ui.theme.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -90,6 +92,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.foundation.focusable
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -97,6 +101,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
@@ -122,9 +127,12 @@ import androidx.compose.ui.unit.offset
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.opentune.data.settings.AppSettings
+import com.opentune.data.together.GifLinks
 import com.opentune.data.together.Member
 import com.opentune.data.together.RoomCode
+import com.opentune.data.together.Stickers
 import com.opentune.data.together.Together
+import com.opentune.data.together.Track
 import com.opentune.ui.KeepChromeOut
 import com.opentune.ui.components.Artwork
 import com.opentune.ui.components.GlassPage
@@ -135,6 +143,7 @@ import com.opentune.ui.components.ToggleRow
 import com.opentune.ui.components.glass
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.vectorResource
@@ -567,6 +576,15 @@ internal fun RoomView(
     var message by rememberSaveable { mutableStateOf("") }
     var inviting by rememberSaveable(r.code.raw) { mutableStateOf(openInvite) }
     var open by rememberSaveable(r.code.raw) { mutableStateOf(false) }
+    var stickersOpen by rememberSaveable { mutableStateOf(false) }
+    // The "is writing" sign: said when it starts and when it stops, and again every few
+    // seconds while it goes on, so it doesn't fade at the other end of a long thought.
+    var writing by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(writing) { while (writing) { delay(3_000); Together.type(true) } }
+    val stoppedWriting = {
+        if (writing) { writing = false; Together.type(false) }
+        Unit
+    }
     val typing = remember { FocusRequester() }
     val list = rememberLazyListState()
     // The island sits on the dock, and on the keyboard while it's up.
@@ -611,6 +629,7 @@ internal fun RoomView(
     val shown = remember(r.code) { Animatable(if (still) 1f else 0f) }
     LaunchedEffect(r.code) { if (!still) shown.animateTo(1f, spring(dampingRatio = 0.9f, stiffness = 240f)) }
     if (inviting) InviteSheet(r.code, r.hosting, onDismiss = { inviting = false })
+    if (stickersOpen) StickerSheet(onDismiss = { stickersOpen = false })
     val meSpeaking by Together.speaking.collectAsState()
     val speaking = r.talking.toSet() + listOfNotNull(r.myId.takeIf { meSpeaking })
     GlassPage(
@@ -624,8 +643,13 @@ internal fun RoomView(
                     r, speaking, open,
                     onOpen = { if (it) open = true else close() },
                     message = message,
-                    onMessage = { message = it.take(300) },
-                    onSend = { Together.say(message); message = "" },
+                    onMessage = { m ->
+                        message = m.take(300)
+                        if (m.isNotBlank() && !writing) { writing = true; Together.type(true) }
+                        else if (m.isBlank()) stoppedWriting()
+                    },
+                    onSend = { Together.say(message); message = ""; stoppedWriting() },
+                    onStickers = { stickersOpen = true },
                     typing = typing,
                     still = still,
                     modifier = Modifier.align(Alignment.BottomCenter).bottomPadding(above)
@@ -645,6 +669,7 @@ internal fun RoomView(
             item { PageHeader(if (r.hosting) "Your room" else com.opentune.i18n.Tr.f("{0}'s room", r.hostName ?: com.opentune.i18n.Tr.t("Friend")), onBack = onBack) }
             item { CodeCard(r, onInvite = { inviting = true }, onCopy = { copyCode(context, r.code) }) }
             item { NowInRoom(r) }
+            item { RoomQueue(r) }
             if (r.holding) {
                 item {
                     Row(
@@ -755,6 +780,7 @@ private fun RoomIsland(
     message: String,
     onMessage: (String) -> Unit,
     onSend: () -> Unit,
+    onStickers: () -> Unit,
     typing: FocusRequester,
     still: Boolean,
     modifier: Modifier = Modifier,
@@ -834,7 +860,29 @@ private fun RoomIsland(
             Column {
                 if (live) HearTalk(inCall)
                 Spacer(Modifier.height(if (live) 2.dp else ISLAND_EDGE))
-                MessageBox(message, onMessage, onSend, typing, voiceNotes = live)
+                MessageBox(message, onMessage, onSend, typing, voiceNotes = live, onStickers = onStickers)
+                // Who's writing, right under the box they're writing in. The last sign is
+                // held while it fades out: a leaving AnimatedVisibility composes its content
+                // once more with the state already empty, and reading the writers then would
+                // read an empty list — so the empty case says nothing, and the fading text
+                // is the one from before, not a blank.
+                val writers = r.members.filter { it.id in r.typing && it.id != r.myId }.map { it.name }
+                val writing = when (writers.size) {
+                    0 -> null
+                    1 -> com.opentune.i18n.Tr.f("{0} is writing…", writers[0])
+                    2 -> com.opentune.i18n.Tr.f("{0} and {1} are writing…", writers[0], writers[1])
+                    else -> com.opentune.i18n.Tr.f("{0} and {1} more are writing…", writers[0], writers.size - 1)
+                }
+                var heldWriting by remember { mutableStateOf("") }
+                if (writing != null) heldWriting = writing
+                AnimatedVisibility(writing != null) {
+                    Text(
+                        heldWriting,
+                        Modifier.padding(start = 10.dp, bottom = 6.dp),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
             }
         }
     }
@@ -856,6 +904,12 @@ private fun islandText(r: Together.Room, speaking: Set<String>, open: Boolean, m
         else -> com.opentune.i18n.Tr.f("{0} and {1} more are talking", talkers[0], talkers.size - 1)
     }
     val others = r.members.size - 1
+    val writers = r.members.filter { it.id in r.typing && it.id != r.myId }.map { it.name }
+    val writing = when (writers.size) {
+        0 -> null
+        1 -> com.opentune.i18n.Tr.f("{0} is writing…", writers[0])
+        else -> com.opentune.i18n.Tr.f("{0} and {1} more are writing…", writers[0], writers.size - 1)
+    }
     val rest = when {
         message.isNotBlank() && !open -> com.opentune.i18n.Tr.f("Draft: {0}", message)
         open -> if (r.phase == Together.Phase.Live) "Hold the mic to talk, or call" else "Write to the room"
@@ -875,6 +929,7 @@ private fun islandText(r: Together.Room, speaking: Set<String>, open: Boolean, m
             else -> "Just talk"
         }
         talking != null -> talking to if (talkMuted) "Talk is off for you" else rest
+        writing != null -> writing to if (talkMuted) "Talk is off for you" else rest
         others <= 0 -> "Just you here" to rest
         else -> com.opentune.i18n.Tr.f("{0} listening", r.members.size) to rest
     }
@@ -977,7 +1032,15 @@ private fun HearTalk(inCall: Boolean) {
             Spacer(Modifier.width(6.dp))
             Text("Hear talk", style = MaterialTheme.typography.labelLarge, color = ink)
         }
-        Spacer(Modifier.width(12.dp))
+        Spacer(Modifier.width(8.dp))
+        // The room's voices, as loud as wanted here: some phones have no call-volume
+        // slider to offer while a room runs, so the room has its own.
+        var volumesOpen by remember { mutableStateOf(false) }
+        IconButton(onClick = { volumesOpen = true }, Modifier.size(32.dp)) {
+            Icon(ImageVector.vectorResource(AppIcons.Tune), "Voice volumes", Modifier.size(18.dp), tint = scheme.onSurfaceVariant)
+        }
+        if (volumesOpen) VoiceVolumes { volumesOpen = false }
+        Spacer(Modifier.width(4.dp))
         Text(
             if (inCall) "Headphones keep the room from echoing" else "Nothing is saved",
             Modifier.weight(1f),
@@ -989,28 +1052,66 @@ private fun HearTalk(inCall: Boolean) {
     }
 }
 
+/** The room's own voice volumes: what you hear, and how loud your own voice goes out. */
+@Composable
+private fun VoiceVolumes(onDismiss: () -> Unit) {
+    val talk by Together.talkVolume.collectAsState()
+    val mic by Together.micGain.collectAsState()
+    com.opentune.ui.components.FloatingDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Voice volumes") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Voices you hear", style = MaterialTheme.typography.bodyMedium)
+                Slider(
+                    talk, { Together.setTalkVolume(it) },
+                    valueRange = 0f..2f,
+                )
+                Text(
+                    com.opentune.i18n.Tr.f("{0}% — past 100 they play louder than the phone's call volume", (talk * 100).toInt()),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(8.dp))
+                Text("Your microphone", style = MaterialTheme.typography.bodyMedium)
+                Slider(
+                    mic, { Together.setMicGain(it) },
+                    valueRange = 0.5f..3f,
+                )
+                Text(
+                    com.opentune.i18n.Tr.f("{0}% — how loud the others hear you", (mic * 100).toInt()),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        confirmButton = { com.opentune.ui.components.SheetButton("Close", onClick = onDismiss, closes = true) },
+    )
+}
+
 /** The message box, with send once there's something to send, or the voice note mic. */
 @Composable
-private fun MessageBox(message: String, onChange: (String) -> Unit, onSend: () -> Unit, typing: FocusRequester, voiceNotes: Boolean) {
+private fun MessageBox(message: String, onChange: (String) -> Unit, onSend: () -> Unit, typing: FocusRequester, voiceNotes: Boolean, onStickers: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
     val recording by Together.recording.collectAsState()
+    val context = LocalContext.current
+    // A keyboard's sticker or GIF: squeezed into what a message can carry (see
+    // Stickers.prepared), which a moving one too heavy to move doesn't survive —
+    // that goes as a still, and says so.
+    fun sendImage(raw: ByteArray) {
+        val keep = Stickers.prepared(raw)
+        if (keep == null) { com.opentune.data.Pills.info("Couldn't add that image", context); return }
+        if (Stickers.animated(raw) && !Stickers.animated(keep)) com.opentune.data.Pills.info("Sent it still — it was too heavy to move", context)
+        Together.say("", sticker = java.util.Base64.getEncoder().encodeToString(keep))
+    }
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-        BasicTextField(
-            message, onChange,
-            singleLine = true,
-            textStyle = MaterialTheme.typography.bodyLarge.copy(color = scheme.onSurface),
-            cursorBrush = SolidColor(scheme.primary),
-            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Send),
-            keyboardActions = KeyboardActions(onSend = { if (message.isNotBlank()) onSend() }),
-            modifier = Modifier.weight(1f).height(ISLAND_ROW).focusRequester(typing)
-                .background(scheme.surfaceContainerHighest, CircleShape)
-                .semantics { contentDescription = "Message the room" },
-            decorationBox = { field ->
-                Box(Modifier.padding(horizontal = 18.dp), contentAlignment = Alignment.CenterStart) {
-                    if (message.isEmpty()) Text("Message the room", style = MaterialTheme.typography.bodyLarge, color = scheme.onSurfaceVariant)
-                    field()
-                }
-            },
+        // Stickers and GIFs, from the phone's own pack.
+        IconButton(onClick = onStickers, Modifier.size(ISLAND_ROW)) {
+            Icon(ImageVector.vectorResource(AppIcons.Image), "Stickers", tint = scheme.onSurfaceVariant)
+        }
+        KeyboardField(
+            message, onChange, onSend, ::sendImage, typing,
+            Modifier.weight(1f).height(ISLAND_ROW).background(scheme.surfaceContainerHighest, CircleShape),
         )
         if (message.isNotBlank()) {
             FilledIconButton(onClick = onSend, Modifier.size(ISLAND_ROW)) { Icon(ImageVector.vectorResource(AppIcons.Send), "Send") }
@@ -1021,6 +1122,114 @@ private fun MessageBox(message: String, onChange: (String) -> Unit, onSend: () -
                 Modifier.size(ISLAND_ROW).background(if (note) scheme.error else scheme.surfaceContainerHighest, CircleShape),
             ) { held ->
                 Icon(ImageVector.vectorResource(AppIcons.GraphicEq),"Hold to record a voice note", Modifier.size(24.dp), tint = if (held) scheme.onError else scheme.onSurfaceVariant)
+            }
+        }
+    }
+}
+
+/** What the field calls through, kept apart from it so the view is made once and always calls home fresh. */
+private class FieldCalls {
+    var onChange: (String) -> Unit = {}
+    var send: () -> Unit = {}
+    var image: (ByteArray) -> Unit = {}
+}
+
+/**
+ * The chat's own field. It takes what the keyboard offers as well as what's
+ * typed: Gboard's stickers and GIFs arrive as images through the input
+ * connection (see [ImageEditText]) and are sent like any sticker, so the
+ * keyboard stops saying this app doesn't take them. Focus from outside —
+ * the island opening the keyboard — passes through to the field itself.
+ */
+@Composable
+private fun KeyboardField(
+    message: String,
+    onChange: (String) -> Unit,
+    onSend: () -> Unit,
+    onImage: (ByteArray) -> Unit,
+    typing: FocusRequester,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val calls = remember { FieldCalls() }
+    calls.onChange = onChange
+    calls.send = onSend
+    calls.image = onImage
+    var edit by remember { mutableStateOf<ImageEditText?>(null) }
+    // What's sent leaves the field with the message's own state (see the send
+    // button's clearing), so the field follows it back: cleared here, cleared there.
+    androidx.compose.runtime.LaunchedEffect(message) {
+        edit?.let { if (it.text.toString() != message) it.setText(message) }
+    }
+    Box(
+        modifier
+            .semantics { contentDescription = "Message the room" }
+            .focusRequester(typing)
+            .onFocusChanged { if (it.isFocused) edit?.requestFocus() }
+            .focusable(),
+    ) {
+        androidx.compose.ui.viewinterop.AndroidView(
+            factory = { ctx -> ImageEditText(ctx, calls) { scheme.onSurfaceVariant.toArgb() }.also { edit = it } },
+            update = { it.setTextColor(scheme.onSurface.toArgb()) },
+            modifier = Modifier.matchParentSize(),
+        )
+        // The hint, as with the other fields: under the field's own text, gone once there is any.
+        if (message.isEmpty()) {
+            Text(
+                "Message the room",
+                style = MaterialTheme.typography.bodyLarge,
+                color = scheme.onSurfaceVariant,
+                modifier = Modifier.align(Alignment.CenterStart).padding(horizontal = 18.dp),
+            )
+        }
+    }
+}
+
+/**
+ * An [android.widget.EditText] that also takes the keyboard's images: what a
+ * keyboard hands over through the input connection's commitContent channel,
+ * which is how its stickers and GIFs are offered (and refused, when a field
+ * doesn't say it accepts them). Arriving images go to [calls].
+ */
+private class ImageEditText(
+    context: android.content.Context,
+    private val calls: FieldCalls,
+    hintColor: () -> Int = { 0 },
+) : android.widget.EditText(context) {
+
+    init {
+        background = null
+        setPadding(0, 0, 0, 0)
+        isSingleLine = true
+        gravity = android.view.Gravity.CENTER_VERTICAL
+        imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEND
+        inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        setHintTextColor(hintColor())
+        textSize = 16f
+        addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) { calls.onChange(s?.toString() ?: "") }
+        })
+        setOnEditorActionListener { _, actionId, keyEvent ->
+            val pressed = actionId == android.view.inputmethod.EditorInfo.IME_ACTION_SEND ||
+                (keyEvent?.action == android.view.KeyEvent.ACTION_DOWN && keyEvent.keyCode == android.view.KeyEvent.KEYCODE_ENTER)
+            if (pressed) { calls.send(); true } else false
+        }
+    }
+
+    override fun onCreateInputConnection(outAttrs: android.view.inputmethod.EditorInfo): android.view.inputmethod.InputConnection? {
+        val ic = super.onCreateInputConnection(outAttrs)
+        androidx.core.view.inputmethod.EditorInfoCompat.setContentMimeTypes(
+            outAttrs,
+            arrayOf("image/gif", "image/webp", "image/png", "image/jpeg"),
+        )
+        return ic?.let {
+            androidx.core.view.inputmethod.InputConnectionCompat.createWrapper(it, outAttrs) { input, _, _ ->
+                // A keyboard's sticker or GIF: read here and handed on; true is what
+                // tells the keyboard it was taken, and keeps it offering them.
+                val bytes = runCatching { context.contentResolver.openInputStream(input.contentUri)?.use { s -> s.readBytes() } }.getOrNull()
+                if (bytes == null) false else { calls.image(bytes); true }
             }
         }
     }
@@ -1167,6 +1376,319 @@ private fun NowInRoom(r: Together.Room) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+    }
+}
+
+/**
+ * The room's queue: everything to come, each in its place with who put it
+ * there. The host (or anyone, when the room is open) moves songs up and down
+ * and takes them out; guests ask the host, who does it and tells everyone.
+ */
+@Composable
+private fun RoomQueue(r: Together.Room) {
+    if (r.queue.isEmpty()) return
+    val canEdit = r.hosting || r.open
+    Column(Modifier.padding(vertical = GAP).roomCard().padding(vertical = 8.dp)) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("Room queue", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Text(com.opentune.i18n.Tr.f("{0} songs", r.queue.size), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        r.queue.forEachIndexed { i, t ->
+            QueueRowRoom(i, t, canEdit, last = i == r.queue.lastIndex)
+            if (i != r.queue.lastIndex) RowDivider()
+        }
+        if (!canEdit) {
+            Text(
+                "Only the host can change the order.",
+                Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/** One song waiting in the room's queue: its place, itself, who added it, and the buttons that move and take it out. */
+@Composable
+private fun QueueRowRoom(place: Int, t: Track, canEdit: Boolean, last: Boolean) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text("${place + 1}", Modifier.width(22.dp), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+        Artwork(t.thumb, Modifier.size(42.dp), AppShapes.small)
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(t.title, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(t.artist, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                t.by?.let { by ->
+                    Spacer(Modifier.width(6.dp))
+                    Box(Modifier.clip(CircleShape).background(avatarColor(by)).padding(horizontal = 7.dp, vertical = 1.dp)) {
+                        Text(by, style = MaterialTheme.typography.labelSmall, color = Color(0xFF0B0B10), maxLines = 1)
+                    }
+                }
+            }
+        }
+        if (canEdit) {
+            IconButton(onClick = { Together.moveSong(place, place - 1) }, enabled = place > 0, modifier = Modifier.size(36.dp)) {
+                Icon(ImageVector.vectorResource(AppIcons.KeyboardArrowUp), "Move up")
+            }
+            IconButton(onClick = { Together.moveSong(place, place + 1) }, enabled = !last, modifier = Modifier.size(36.dp)) {
+                Icon(ImageVector.vectorResource(AppIcons.ExpandMore), "Move down")
+            }
+            IconButton(onClick = { Together.removeSong(t) }, modifier = Modifier.size(36.dp)) {
+                Icon(ImageVector.vectorResource(AppIcons.DeleteOutline), "Remove from the queue", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+}
+
+/**
+ * The sticker picker: this phone's pack to send with a tap, more to import
+ * from what a sticker app exports (or any picture), and a GIF by its URL.
+ */
+@Composable
+private fun StickerSheet(onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val pack by Stickers.stickers.collectAsState()
+    val pick = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) scope.launch {
+            val n = Stickers.import(context, uris)
+            com.opentune.data.Pills.info(if (n == 0) "Couldn't add those" else com.opentune.i18n.Tr.f("{0} stickers added", n), context)
+        }
+    }
+    // A sticker pack, whole: a folder picked once (a sticker app's files, WhatsApp's
+    // own sticker folder) brings in every picture inside it.
+    val pickFolder = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) scope.launch {
+            val n = Stickers.importTree(context, uri)
+            com.opentune.data.Pills.info(
+                when {
+                    n == 1 -> "1 sticker added"
+                    n == 0 -> "No pictures in that folder"
+                    else -> com.opentune.i18n.Tr.f("{0} stickers added", n)
+                },
+                context,
+            )
+        }
+    }
+    var gifUrl by remember { mutableStateOf("") }
+    var resolving by remember { mutableStateOf(false) }
+    fun send(bytes: ByteArray) {
+        onDismiss()
+        Together.say("", sticker = java.util.Base64.getEncoder().encodeToString(bytes))
+    }
+    com.opentune.ui.components.FloatingDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Stickers") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    "Tap one to send it. Stickers live on this phone and go with each message, sealed like the chat.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                if (pack.isEmpty()) {
+                    Text(
+                        "Nothing imported yet. Sticker apps' files, saved GIFs, any picture: Import adds them here.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    pack.chunked(4).forEach { row ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            row.forEach { s ->
+                                androidx.compose.runtime.key(s.id) {
+                                    StickerFromFile(s, Modifier.weight(1f)) { send(it) }
+                                }
+                            }
+                        }
+                    }
+                }
+                Button(onClick = {
+                    pick.launch(arrayOf("image/*"))
+                }, Modifier.fillMaxWidth()) {
+                    Icon(ImageVector.vectorResource(AppIcons.Add), null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Import stickers")
+                }
+                FilledTonalButton(
+                    onClick = {
+                        runCatching { pickFolder.launch(null) }
+                    },
+                    Modifier.fillMaxWidth(),
+                ) {
+                    Icon(ImageVector.vectorResource(AppIcons.Folder), null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Import a whole folder")
+                }
+                HorizontalDivider()
+                Text("A GIF by its address, from the browser's share link:", style = MaterialTheme.typography.bodyMedium)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    BasicTextField(
+                        gifUrl, { gifUrl = it }, singleLine = true,
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        modifier = Modifier.weight(1f).height(ISLAND_ROW)
+                            .background(MaterialTheme.colorScheme.surfaceContainerHighest, CircleShape),
+                        decorationBox = { field ->
+                            Box(Modifier.padding(horizontal = 18.dp), contentAlignment = Alignment.CenterStart) {
+                                if (gifUrl.isEmpty()) Text("https://…gif", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                field()
+                            }
+                        },
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    FilledIconButton(
+                        onClick = {
+                            val u = gifUrl.trim()
+                            gifUrl = ""
+                            if (u.startsWith("http://") || u.startsWith("https://")) {
+                                // What's shared is often the page around the GIF, not the GIF;
+                                // what's sent is the GIF itself (see GifLinks), so no one else
+                                // has to make sense of a page address either.
+                                scope.launch {
+                                    resolving = true
+                                    val direct = GifLinks.resolve(u)
+                                    resolving = false
+                                    if (direct == null) com.opentune.data.Pills.info("Couldn't find a GIF in that link", context)
+                                    else { onDismiss(); Together.say("", gif = direct) }
+                                }
+                            }
+                        },
+                        enabled = gifUrl.isNotBlank() && !resolving,
+                        modifier = Modifier.size(ISLAND_ROW),
+                    ) {
+                        if (resolving) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        else Icon(ImageVector.vectorResource(AppIcons.Send), "Send the GIF")
+                    }
+                }
+            }
+        },
+        confirmButton = { com.opentune.ui.components.SheetButton("Close", onClick = onDismiss, closes = true) },
+    )
+}
+
+/** One sticker of the pack, read from its file and sent when tapped. */
+@Composable
+private fun StickerFromFile(sticker: Stickers.Sticker, modifier: Modifier = Modifier, onSend: (ByteArray) -> Unit) {
+    val bytes by androidx.compose.runtime.produceState<ByteArray?>(null, sticker.id) { value = Stickers.bytes(sticker.id) }
+    Box(
+        modifier.aspectRatio(1f).clip(AppShapes.small).background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            .clickable(onClickLabel = "Send sticker") { bytes?.let(onSend) },
+        contentAlignment = Alignment.Center,
+    ) {
+        val b = bytes
+        if (b != null) StickerArt(b, Modifier.fillMaxSize().padding(4.dp))
+    }
+}
+
+/**
+ * A sticker as it's seen: bytes drawn by the system's own decoder, which is
+ * what keeps a GIF or an animated WebP moving (an [android.widget.ImageView]
+ * starts it by itself). Decoded off the main thread, once per sticker.
+ */
+@Composable
+private fun StickerArt(bytes: ByteArray, modifier: Modifier = Modifier, onClick: (() -> Unit)? = null) {
+    val context = LocalContext.current
+    val drawable by androidx.compose.runtime.produceState<android.graphics.drawable.Drawable?>(null, bytes) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching {
+                if (android.os.Build.VERSION.SDK_INT >= 28) {
+                    android.graphics.ImageDecoder.decodeDrawable(android.graphics.ImageDecoder.createSource(bytes))
+                } else {
+                    android.graphics.drawable.BitmapDrawable(context.resources, android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size))
+                }
+            }.getOrNull()
+        }
+    }
+    Box(
+        modifier.then(if (onClick == null) Modifier else Modifier.clickable(onClick = onClick)),
+        contentAlignment = Alignment.Center,
+    ) {
+        val d = drawable
+        if (d != null) {
+            androidx.compose.ui.viewinterop.AndroidView(
+                factory = { ctx -> android.widget.ImageView(ctx) },
+                update = { it.setImageDrawable(d) },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+    }
+}
+
+/**
+ * A GIF by its URL, fetched on this phone's connection and drawn like a
+ * sticker. A shared link is often the page around the GIF rather than the
+ * GIF itself, so the address is resolved first (see [GifLinks]); a GIF that
+ * won't load says so and tries again when tapped, rather than spinning
+ * forever.
+ */
+@Composable
+private fun GifImage(url: String, modifier: Modifier = Modifier, onClick: (() -> Unit)? = null) {
+    var attempt by remember(url) { mutableStateOf(0) }
+    var failed by remember(url) { mutableStateOf(false) }
+    val bytes by androidx.compose.runtime.produceState<ByteArray?>(null, url, attempt) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { fetchGif(url) }
+    }
+    // A GIF that's been loading for a while without landing says so and offers itself again,
+    // rather than spinning forever (see the comment above).
+    androidx.compose.runtime.LaunchedEffect(url, attempt) {
+        kotlinx.coroutines.delay(15_000)
+        if (bytes == null) failed = true
+    }
+    val b = bytes
+    when {
+        b != null -> StickerArt(b, modifier, onClick)
+        failed -> Row(
+            modifier.then(Modifier.clip(AppShapes.small)),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                Modifier.clickable { failed = false; attempt++ },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(ImageVector.vectorResource(AppIcons.Link), "GIF", Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.width(6.dp))
+                Text("Tap to load", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        else -> Box(modifier, contentAlignment = Alignment.Center) { CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) }
+    }
+}
+
+/** The GIF's bytes at [url]: the address resolved (see [GifLinks]), fetched small, and checked to really be a picture. */
+private suspend fun fetchGif(url: String): ByteArray? = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+    runCatching {
+        val direct = GifLinks.resolve(url) ?: return@runCatching null
+        com.opentune.data.Http.client.newCall(okhttp3.Request.Builder().url(direct).build()).execute().use { r ->
+            if (!r.isSuccessful) return@runCatching null
+            val body = r.body ?: return@runCatching null
+            val out = java.io.ByteArrayOutputStream()
+            body.byteStream().use { s ->
+                val buf = ByteArray(16 * 1024)
+                while (true) {
+                    val n = s.read(buf)
+                    if (n < 0) break
+                    if (out.size() + n > 6 * 1024 * 1024) return@runCatching null
+                    out.write(buf, 0, n)
+                }
+            }
+            val bytes = out.toByteArray()
+            // Whatever came, it has to be a picture: GIF, WebP, PNG or JPEG, by its own first bytes.
+            val magic = bytes.size >= 12 && (
+                String(bytes, 0, 6, Charsets.US_ASCII) == "GIF89a" ||
+                    String(bytes, 0, 4, Charsets.US_ASCII) == "RIFF" ||
+                    bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() ||
+                    bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte()
+                )
+            if (magic) bytes else null
+        }
+    }.getOrNull()
+}
+
+/** A sticker tapped in the chat, as big as the screen allows; tapped again, it goes away. */
+@Composable
+private fun StickerEnlarged(bytes: ByteArray, onDismiss: () -> Unit) {
+    androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) {
+        Box(Modifier.fillMaxSize().clickable { onDismiss() }, contentAlignment = Alignment.Center) {
+            StickerArt(bytes, Modifier.fillMaxWidth(0.85f).aspectRatio(1f))
         }
     }
 }
@@ -1358,8 +1880,17 @@ private fun ChatBubble(line: Together.ChatLine) {
                 .padding(horizontal = 14.dp, vertical = 9.dp),
         ) {
             if (!line.mine) Text(line.name, style = MaterialTheme.typography.labelMedium, color = avatarColor(line.name))
+            var enlarged by remember { mutableStateOf<ByteArray?>(null) }
+            enlarged?.let { bytes -> StickerEnlarged(bytes) { enlarged = null } }
             val clip = line.voice
-            if (clip != null) VoiceBubble(clip) else Text(line.text, style = MaterialTheme.typography.bodyLarge)
+            val gif = line.gif
+            val stickerBytes = remember(line.sticker) { Stickers.sent(line.sticker) }
+            when {
+                clip != null -> VoiceBubble(clip)
+                stickerBytes != null -> StickerArt(stickerBytes, Modifier.size(128.dp)) { enlarged = stickerBytes }
+                gif != null -> GifImage(gif, Modifier.size(150.dp))
+                else -> if (line.text.isNotEmpty()) Text(line.text, style = MaterialTheme.typography.bodyLarge)
+            }
             Text(
                 time,
                 Modifier.align(Alignment.End),

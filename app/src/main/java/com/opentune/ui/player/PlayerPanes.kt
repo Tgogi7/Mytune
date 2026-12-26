@@ -143,6 +143,9 @@ fun QueuePane(
     val far = com.opentune.data.connect.Connect.controlling.collectAsState().value
     val autoplay = far?.state?.autoplay ?: AppSettings.playback.collectAsState().value.autoplay ||
             queue.count { it.queueTier != com.opentune.data.model.QueueTier.AUTOPLAY } == 1
+    // In a room, the rows say who added each song: the room's own queue, as everyone sees it.
+    val room by com.opentune.data.together.Together.room.collectAsState()
+    val addedBy = remember(room) { room?.queue?.mapNotNull { t -> t.by?.let { t.id to it } }?.toMap() }
     val haptics = com.opentune.ui.components.rememberHaptics()
     val rowPx = with(LocalDensity.current) { QUEUE_ROW.toPx() }
     // A local copy of the upcoming order, so a drag can move rows before the player hears of it.
@@ -254,14 +257,14 @@ fun QueuePane(
             if (playedOpen) itemsIndexed(played, key = { _, index -> "p" + rowKeys.getOrElse(index) { "$index" } }) { _, index ->
                 val song = queue.getOrNull(index) ?: return@itemsIndexed
                 Box(Modifier.animateItem().graphicsLayer { alpha = 0.7f }) {
-                    QueueRow(song, isCurrent = false, isPlaying = false, handle = false, onClick = { onPlayIndex(index) }, onRemove = { onRemoveIndex(index) })
+                    QueueRow(song, isCurrent = false, isPlaying = false, handle = false, onClick = { onPlayIndex(index) }, onRemove = { onRemoveIndex(index) }, by = addedBy?.get(song.videoId))
                 }
             }
         }
         queue.getOrNull(currentIndex)?.let { current ->
             item(key = "now-label") { PaneLabel("Now playing") }
             item(key = "now") {
-                QueueRow(current, isCurrent = true, isPlaying = isPlaying, handle = false, onClick = {}, onRemove = null)
+                QueueRow(current, isCurrent = true, isPlaying = isPlaying, handle = false, onClick = {}, onRemove = null, by = addedBy?.get(current.videoId))
             }
         }
         item(key = "autoplay") {
@@ -272,6 +275,7 @@ fun QueuePane(
                         style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     Text(
                         when {
+                            room != null -> "Listening together · each song says who added it"
                             shuffle -> "Shuffled · turn shuffle off to reorder"
                             shuffled -> "Shuffled · drag to change the order"
                             smartShuffle -> "Smart shuffle · similar songs are marked with a sparkle"
@@ -360,7 +364,7 @@ fun QueuePane(
                     ),
             ) {
                 Column {
-                    QueueRow(song, isCurrent = false, isPlaying = false, handle = canDrag, onClick = { onPlayIndex(index) }, onRemove = { onRemoveIndex(index) })
+                    QueueRow(song, isCurrent = false, isPlaying = false, handle = canDrag, onClick = { onPlayIndex(index) }, onRemove = { onRemoveIndex(index) }, by = addedBy?.get(song.videoId))
                 }
             }
             if (pos == order.lastIndex) Spacer(Modifier.height(8.dp))
@@ -428,7 +432,7 @@ private fun PaneLabel(text: String) {
 }
 
 @Composable
-private fun QueueRow(song: Song, isCurrent: Boolean, isPlaying: Boolean, handle: Boolean, onClick: () -> Unit, onRemove: (() -> Unit)?) {
+private fun QueueRow(song: Song, isCurrent: Boolean, isPlaying: Boolean, handle: Boolean, onClick: () -> Unit, onRemove: (() -> Unit)?, by: String? = null) {
     Row(
         Modifier.fillMaxWidth().height(QUEUE_ROW).clip(AppShapes.small).clickable(onClick = onClick),
         verticalAlignment = Alignment.CenterVertically,
@@ -452,7 +456,12 @@ private fun QueueRow(song: Song, isCurrent: Boolean, isPlaying: Boolean, handle:
                 }
                 Text(song.title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            Text(song.artist, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(
+                if (by == null) song.artist else com.opentune.i18n.Tr.f("{0} · added by {1}", song.artist, by),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
         }
         if (isCurrent) NowPlayingBars(isPlaying, MaterialTheme.colorScheme.onSurface, Modifier.padding(horizontal = 12.dp))
         if (onRemove != null) {
