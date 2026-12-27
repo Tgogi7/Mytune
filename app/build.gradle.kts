@@ -14,7 +14,7 @@ android {
     }
     namespace = "com.opentune"
     // InnerTubeX's AAR is compiled against 37; targetSdk (runtime behaviour) stays 36.
-    compileSdk = 37
+    compileSdkVersion("android-37.0")
 
     defaultConfig {
         applicationId = "com.opentune.relay"

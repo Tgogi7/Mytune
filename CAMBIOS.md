@@ -5,7 +5,319 @@ Todo verificado: el proyecto compila completo (APK debug incluido, con el
 código nativo de core). Abre la carpeta en Android Studio y compila como
 siempre; nada de tu configuración del servidor Debian cambia.
 
-## 0. NUEVO en esta versión: la jam ya no te expulsa
+## 0b. NUEVO (ronda del arrastre fino, los GIFs y el plan del DJ)
+
+**La cola se arrastra como debe**
+- Tocar la agarradera y arrastrar ya no pelea con la pantalla: el gesto es
+  de la agarradera desde el primer píxel (la lista no puede robarlo para
+  hacer scroll). La fila sigue el dedo, se reordena al pasar sobre cada
+  canción, y al acercarla al tope o al fondo del panel la lista CAMINA SOLA
+  en esa dirección (el dedo quieto, la lista deslizándose debajo): subir una
+  canción diez puestos es un solo arrastre. Donde la sueltas, ahí se queda,
+  con su sombrita mientras la llevas.
+
+**Los GIFs: sin repetidos y de verdad infinitos**
+- La búsqueda de GIFs ahora usa la API propia de Tenor (la misma que usa
+  tenor.com en el navegador, sin cuenta ni registro): cada página trae
+  resultados NUEVOS por siempre — scroll al fondo y sigue trayendo — sin el
+  baile de "recarga y repite los mismos". Al agotarse la búsqueda avisa
+  "No hay más GIFs para esta búsqueda" en lugar de fingir que hay más.
+
+**El chat principal no vuelve al inicio**
+- Un dedo sobre el chat es sagrado: mientras tocas la lista (leyendo,
+  eligiendo, copiando) NADA la mueve — ni un mensaje nuevo ni el teclado.
+  Y la posición queda ANCLADA a la línea que estabas viendo: aunque la
+  pantalla se remonte por lo que sea, vuelve exactamente a donde la dejaste
+  y no al principio. (El mismo blindaje del chat del panel, ahora en los
+  dos.)
+
+**Stickers y GIFs también desde el chat de la cola, teclado mediante**
+- El panel se acomoda ahora sobre el teclado (como la pantalla principal):
+  el campo y sus botones quedan a la vista mientras escribes. El botón de
+  stickers/GIFs del chat de la cola abre la hoja completa (cierra el
+  teclado para ella, como WhatsApp cambia teclado por panel) y enviar
+  stickers y GIFs desde ahí va igual que en el chat principal.
+
+**Mensajes mucho más largos**
+- El límite de texto pasa de 300 a 2.000 caracteres en todos los chats
+  (isla y panel): historias enteras caben ya.
+
+## 0a. NUEVO (ronda de las reacciones y el chat de WhatsApp)
+
+**AVISO DE COMPILACIÓN — el SDK de Google cambió (dic. 2026)**
+- Google ahora empaqueta la plataforma API 37 como «android-37.0» (versionado
+  por minor). El proyecto se actualizó para seguirla: **AGP 8.13.0** y
+  **Gradle 8.13** (antes 8.10.1 / 8.11.1), y `compileSdkVersion("android-37.0")`
+  en los dos módulos (app y core). Al abrir en Android Studio te pedirá
+  sincronizar con el Gradle nuevo — dale y descarga solito. Si tu Android
+  Studio es muy viejo, actualízalo (Ladybug o más nuevo).
+
+**El bicho del salto al inicio — encontrado y matado**
+- La lista del chat se guiaba por el PUESTO de cada mensaje, no por su
+  nombre: cuando el chat pasaba de 100 líneas, cada línea nueva corría TODAS
+  las claves y cada burbuja se recreaba (gestos, animaciones, lo que tenías
+  bajo el dedo). Eso era el "se me reinicia el chat y copio mal". Ahora
+  cada línea tiene su propio nombre (las del sistema también) y la lista
+  se guía por él: recortar el chat ya no toca nada de lo que ves.
+- El teclado ya no sacude el chat: solo sigue el final cuando el teclado
+  SUBE de verdad, no en cada parpadeo de su barra de sugerencias.
+
+**Copiar como WhatsApp (tocar y sostener)**
+- Sostén una burbuja: sale el menú con los emojis (❤️ 😂 😮 😢 🙏 👍),
+  Responder y Copiar. Copiar ya no depende de seleccionar texto frágil:
+  va directo al portapapeles y avisa "Copiado". El menú está en los dos
+  chats (el de la jam y el del panel).
+
+**Reacciones con emoji**
+- Elige un emoji del menú y la burbuja lo lleva como chip (con cuántos lo
+  pusieron; mantener el chip dice quiénes). Tu propio emoji va resaltado;
+  tocarlo de nuevo lo quita, como el corazón de WhatsApp.
+
+**El chat del panel, ahora sí un chat completo**
+- Abajo de "sonando": quiénes están (caritas y cuántos), el botón de la
+  llamada y su micrófono, y un engranaje que salta a los ajustes de la sala
+  (que siguen en la pestaña de la cola, con su propio micrófono ahora).
+- El chat muestra los últimos 30 leídos + todos los no leídos, con barra
+  propia, y abajo EL CAMPO: escribir y enviar, stickers/GIFs con el botón,
+  responder desde el menú, la cita con su X para quitarla, y el aviso de
+  "está escribiendo…". Atrás vuelve a la cola; tocar afuera cierra todo.
+
+**El aviso de arriba, fino**
+- Solo avisa de mensajes DE LOS DEMÁS (tuyos nunca) y solo si NO estás ya
+  viendo un chat: ni en la pantalla de la jam ni con el chat del panel
+  abierto. En la biblioteca, el inicio, buscando, donde sea: ahí sí avisa.
+
+**La numeración volvió**
+- Las filas de la cola traen su número otra vez (era bueno, sí), con la
+  agarradera de arrastre a su izquierda: número y mano, los dos.
+
+## 0. NUEVO en esta versión: respuestas, ticks verdaderos y el chat en todas partes
+
+**Respuestas estilo WhatsApp**
+- Desliza un mensaje hacia el centro de la pantalla (los recibidos hacia la
+  derecha, los tuyos hacia la izquierda): la burbuja sigue el dedo, aparece
+  la flechita de responder, y al soltar la cita queda lista arriba del
+  campo. Se escribe y se envía: llega con la cita dibujada (nombre en
+  color y vista previa), igual que WhatsApp. La cita viaja dentro del
+  mensaje cifrado.
+
+**Palomitas verdaderas (reloj → ✓ → ✓✓ → ✓✓ azules)**
+- Lo que dicen ahora es verdad, nada de adornos: un reloj mientras ningún
+  relay ha tomado tu mensaje; una ✓ cuando ya está en camino; ✓✓ cuando
+  el teléfono del otro DICE que lo tiene (nuevo acuse de llegada, por
+  lotes para no malgastar eventos); y ✓✓ azules cuando lo leyó. Si el
+  "lo tengo" o el "lo leí" se pierden en una caída de red, al reconectar
+  se vuelven a enviar los dos.
+- Ojo: tu amiga necesita esta misma versión para que te salgan las ✓✓
+  (los acuses son nuevos); las azules ya salían.
+
+**El chat, desde cualquier pantalla**
+- En el panel de la cola (que ya está en todas las pantallas de la app)
+  hay un botón "Chat" abajo con cuántos nuevos hay: abre el chat dentro
+  del panel — los últimos 10 leídos y TODOS los no leídos, para que nada
+  se te escape sin arrastrar toda la conversación. Atrás vuelve a la cola;
+  otro atrás (o tocar afuera) cierra el panel.
+- Si llega algo mientras no estás en la pantalla de la jam, avisa arriba
+  qué es: "Tgg envió un sticker" / "...un GIF" / "...una nota de voz".
+
+**La cola, con mano propia**
+- Las flechitas de subir/bajar se fueron: cada canción tiene la agarradera
+  (el cosito con rayitas) — se toca, se arrastra y se suelta donde va,
+  de una sola tirada aunque la canción esté al final de la cola.
+- Arriba del panel ahora dice qué está SONANDO: canción, artista, quién la
+  puso (nada si se puso sola — la radio), y una barrita de avance con el
+  minuto donde va la sala. Sin controles: informa, no maneja.
+- La cola ya no se corta en 15: ahora lleva hasta 100 canciones.
+
+**Stickers**
+- La hoja dice cuántos hay ("N aquí") — así se ve si el paquete tiene todo
+  lo que debería.
+- Tocar un sticker que no se puede leer ya no es silencio: avisa "No se
+  pudo leer ese".
+- El botón de WhatsApp prueba las carpetas de todas las versiones; si tu
+  teléfono (o el de tu amiga) tiene los stickers en otra carpeta, al no
+  hallarlas abre solo el selector de carpetas para señalarla.
+- LO DE "FAVORITOS": los stickers que marcas con ♥ en WhatsApp viven en
+  el almacén PRIVADO de WhatsApp (acceso solo con root) — NINGUNA app
+  puede leerlos de ahí. Truco honesto: mándatelos a ti misma en un chat
+  de WhatsApp (quedan en la carpeta de media) y luego sí salen con el
+  botón.
+- El buscador de GIFs ya no se queda en la primera tanda: al llegar al
+  final trae más solo (Tenor → stickers animados de Tenor → Giphy), hasta
+  agotar la búsqueda.
+
+**Stickers con sonido (investigado)**
+- WhatsApp los estrenó en diciembre 2026: son VIDEOS cortos con audio.
+  Los nuestros serían lo mismo — un videíto en la burbuja. Eso va de la
+  mano con "enviar fotos y videos" (ver abajo), mismo tren.
+
+**Fotos y videos (veredicto honesto)**
+- FOTOS: ya funcionan hoy — el teclado entrega cualquier imagen y la app
+  la envía sellada (chiquita) o por enlace (pesada). Nada que romper.
+- VIDEOS: mejor en veremos por ahora — un video típico son 10-50 MB; con
+  tu subida de ~4 Mbps tardarían 20-100 s por envío y el reproductor en
+  el chat es una obra aparte. Cuando lo hagamos, tu servidor Debian (la
+  guía nueva) lo lleva sin sudar.
+
+**Tu Debian como servidor de la jam (guía completa: SERVIDOR-DEBIAN.md)**
+- Veredicto: el chat y la jam se quedan en los relays (sin dueño, cifrado,
+  sin puntos de falla); tu Debian entra como ALMACÉN de stickers y GIFs:
+  Ajustes → "Un servidor tuyo" → pones la dirección y todos los stickers
+  viajan por tu propio cable, sin catbox ni envs ni baneos ajenos. Si tu
+  servidor está apagado, la app cae a los públicos sola.
+- La guía (Caddy + PHP + HTTPS gratis + DDNS + limpieza de archivos) está
+  en SERVIDOR-DEBIAN.md, paso a paso, con la prueba con curl.
+
+**Además, por debajo**
+- Dos relays más al grupo (diez en total): menos ventanas de baneo.
+- El aviso de "escribiendo..." sigue cada 6 s; los acuses van en lotes de
+  1,5 s para no gastar eventos de los que los relays miden (60/min).
+
+## 0b. Lo de la ronda anterior (los pesados van por enlace)
+
+**Stickers y GIFs pesados — enteros y moviéndose**
+- El chat viaja sellado por relays públicos que limitan cada mensaje (~64KB).
+  Un sticker animado no se puede comprimir sin congelarlo, así que los pesados
+  se alojan en un host gratuito y sin cuenta y en el mensaje viaja solo el
+  enlace, sellado como todo lo demás. El que lo recibe lo ve entero y
+  moviéndose — el enlace es solo el transporte; lo que se ve es el GIF.
+- Tres hosts en cadena (el primero que contesta gana): catbox.moe
+  (gratuito, sin cuenta, guarda para siempre, hasta 200MB por archivo),
+  envs.sh y 0x0.st (guardan al menos un mes, casi siempre mucho más).
+  Pixeldrain salió de la cadena: ahora exige cuenta. La app recuerda el
+  último que SÍ funcionó y lo intenta primero la próxima vez, para no
+  repetir la espera en redes donde uno no entra.
+- El mismo sticker no se sube dos veces: se recuerda lo ya subido (por su
+  contenido), así que mandar el mismo 100 veces no crea 100 copias.
+- ¿Por qué permanente y no "que se borre en un día"? Porque un chat se
+  relee: un sticker que caduca rompería todos los mensajes viejos al día
+  siguiente. Y el volumen de un chat (unos KB por sticker) es nada para un
+  host que lleva años guardando archivos gratis.
+- Animado ≤32KB → dentro del mensaje sellado (lo más privado: no sale del
+  chat). Estático → comprimido como siempre. Si ningún host contesta, se
+  envía quieto como antes y avisa "No pude alojarlo: lo mandé quieto".
+  Al subir, avisa "Subiéndolo…" para que se vea que no se murió.
+- Privacidad de los por-enlace: el mensaje sigue sellado de principio a
+  fin, pero la imagen vive en el host con una dirección impredecible; solo
+  la vea quien tenga el mensaje (el mismo trato que un GIF de Tenor). Los
+  pequeños (≤32KB) nunca salen del chat.
+- Por qué no separar el chat a otro relay: el texto del chat es diminuto y
+  viaja perfecto donde está; cualquier relay pone tope de tamaño, así que
+  un GIF de 2MB no cabe en NINGÚN mensaje — por eso hasta WhatsApp y
+  Telegram mandan los medios por archivo/enlace, no dentro del mensaje.
+
+**Arreglos de esta ronda — los que el log delató**
+- El misterio del mensaje vacío: los stickers de WhatsApp animados viajaban
+  ENTEROS dentro del mensaje (500-780KB) y los relays los rechazan
+  ("event too large") — tu amigo no recibía nada. Ahora un sticker que no
+  cabe en un mensaje va por enlace (alojado en envs.sh) y llega entero y
+  moviéndose. Los quietos pequeños siguen yendo dentro, sellados.
+- Esos eventos gigantes desataban baneos de IP en los relays ("too many
+  rate-limit violations" ×1.149 en tus logs) — y con la IP bloqueada se
+  caían textos y PALOMITAS. Sin eventos gigantes, sin baneos. Además el
+  aviso de "escribiendo..." ahora habla cada 6 segundos, no cada 3 (los
+  relays miden los eventos por minuto).
+- El GIF del teclado que se enviaba DOS veces: mi reintento silencioso y el
+  otro canal del teclado entregaban los dos (subió dos veces, 731KB cada
+  uno). Ahora el reintento se calla si el otro canal ya entregó.
+- catbox contestaba "HTTP 412" desde tu red y sus enlaces no cargaban ahí
+  (por eso el GIF "se queda cargando"): ahora la cadena prueba envs.sh
+  PRIMERO, que sí funciona desde redes quisquillosas.
+- El botón de WhatsApp decía "no encontré la carpeta": tu WhatsApp usa la
+  carpeta nueva de Android 14 (Media dentro de WhatsApp). Añadidas esas
+  rutas.
+- El log de importaciones ahora dice cuánto tiene el paquete al final
+  ("the pack now holds N") — la próxima vez sabremos si el paquete tiene
+  los 200 y es la cuadrícula la que no los pinta.
+
+**La cola, como pediste**
+- El botón cerrado es una PÍLDORA HORIZONTAL a la mitad del lado derecho —
+  no en medio de la pantalla, no tapa el chat.
+- Mientras haya una jam activa, ese botón aparece en TODAS las pantallas de
+  la app (Casa, Biblioteca, donde sea), no solo en la de la sala.
+- Al abrirse, la cola sale EN UNA VENTANA PROPIA, encima de TODO: del
+  reproductor de abajo, del panel de mensajes, del dock — completa y de
+  arriba abajo. Dentro siguen la cola, la escucha/integrantes y ajustes.
+- El log de la jam se mudó a los AJUSTES DE LA APP, arriba del todo, con
+  su peso, Exportar (archivo) y Vaciar — se ve entero.
+
+**El log de la jam (tu idea — dejar de luchar a ciegas)**
+- Todo lo que pasa dentro de la jam queda escrito al pasar: mensajes enviados
+  y recibidos (tipo y peso, nunca el contenido), palomitas avisadas y
+  llegadas, importaciones (cuántas entraron, cuántas ya estaban, cuántas
+  ilegibles), subidas (qué host contestó y qué código si no), búsquedas de
+  Tenor, GIFs que no cargan, teclados que no entregan, relays que rechazan
+  o se caen.
+- Está en Ajustes de la sala (dentro del cajón de la cola): "Lo que pasó en
+  la jam" — dice cuánto pesa, botón Exportar (manda un ARCHIVO, no texto
+  por el portapapeles que se corta) y botón Vaciar.
+- Se guarda hasta 400KB (la mitad vieja se va sola), solo en tu teléfono,
+  y no sale de él salvo que lo exportes.
+
+**Escucha, integrantes y ajustes — fuera del chat**
+- "N en la sala", los integrantes y los ajustes se mudaron DENTRO del cajón
+  de la cola: la página de la sala es ahora toda chat, y lo demás se saca
+  cuando se quiere. Así nada obstruye la conversación.
+- El botón de la cola cerrada ahora es una píldora en el CENTRO de la
+  pantalla (no abajo a la derecha), lejos del campo de texto y del teclado:
+  el chat abierto ya no lo tapa.
+
+**Visto por otros — el chat ahora avisa (estilo WhatsApp)**
+- Tus mensajes (texto, stickers, GIFs y notas de voz) muestran ✓ cuando
+  salieron y ✓✓ en color cuando alguien los tuvo en pantalla. Se marca al
+  abrir la sala o al ver el final del chat, y se recuerda aunque la app se
+  reinicie.
+
+**El cajón de la cola, con sus límites**
+- El cajón ya no llega hasta abajo: termina encima del reproductor y de
+  los botones de Casa/Biblioteca (y encima del teclado cuando está
+  abierto), y empieza debajo de la cabecera — un panel flotante y
+  redondeado, no una pared de lado a lado.
+- La superficie es sólida y el título nítido; el riel quedó como una
+  pestañita corta en el borde derecho, con el número de canciones.
+
+## 0a. Ronda anterior: la reforma del chat de la jam
+
+**GIFs de verdad, sin enlaces**
+- Pestaña "GIFs" en la hoja de stickers: se BUSCA en Tenor desde la propia
+  app y se toca el que se quiere. Sin enlaces, sin cuenta, sin API de pago:
+  se leen las mismas páginas públicas que ve el navegador, y de ahí sale la
+  dirección directa del GIF. Pegar enlace sigue ahí como respaldo (y si
+  pegas una página de Tenor/Giphy, se resuelve al GIF real antes de enviar).
+- El teclado ya puede enviar sus stickers/GIFs de verdad: el campo acepta
+  imágenes por los dos caminos que usan los teclados (commitContent del
+  input connection y el receive-content del view, el moderno). Un estático
+  se comprime solo; un GIF muy pesado se envía quieto y avisa con pastilla.
+  Si el teclado no puede leer algo, también lo dice.
+
+**Stickers: más vías de importación**
+- "Stickers de WhatsApp": un toque lee la carpeta
+  `Android/media/com.whatsapp/WhatsApp Media/WhatsApp Stickers` (Android 11
+  la deja leer directamente). Si no existe, lo dice.
+- "Una carpeta por su ruta": escribes la ruta a mano (p. ej.
+  `/storage/emulated/0/Download/stickers`) y entran todas las imágenes —
+  para MIUI, cuyo selector de carpetas no deja elegir carpetas.
+- Se mantienen: importar imágenes sueltas y la carpeta por el selector del
+  sistema (donde sí funcione).
+
+**El volumen que sí cambia algo**
+- La causa del "no hace nada": las voces de la jam van por el canal de
+  LLAMADA del teléfono, y si ese canal está bajito (como en el de tu
+  amiga), ningún slider de la app lo levantaba. Ahora, al entrar en
+  llamada, el canal se sube solo hasta al menos el 70% (avisa con una
+  pastilla), y "Voces que escuchas" llega hasta 300%.
+- "Tu micrófono" (50–300%) se aplica a todo lo grabado; solo se nota
+  cuando alguien está escuchando, pruébalo en llamada.
+
+**La cola de la sala, a un costado**
+- La cola ya no ocupa la parte de arriba de la página: vive en un cajón al
+  lado derecho que se desliza, con un riel siempre visible (flechita con
+  el número de canciones, como la pestaña para sacar un disco). Tocas, se
+  abre; tocas de nuevo (o la página), se guarda.
+- El chat subió: queda justo debajo de lo que suena, y la información de
+  la sala (quién escucha, ajustes) va después — la conversación manda.
+
+## 0b. Ronda anterior: la jam ya no te expulsa
 
 **Con la pantalla apagada sigues dentro**
 - La sala ya no dependía de la pantalla que la mostraba: al apagarse la
@@ -139,17 +451,20 @@ inglés, como siempre.
 - Radio: `AppSettings.kt` (RadioMode), `Autoplay.kt`, `QueueEngine.kt`,
   `PlaybackService.kt`, `PlayerConnection.kt`, `PlayerViewModel.kt`,
   `SettingsScreen.kt`.
-- Jam: `Messages.kt`, `RoomSession.kt`, `Together.kt`, `Voice.kt`,
-  `ConnectionPlayer.kt`, `Core.kt`, `AndroidManifest.xml` (core).
-- Nuevos: `Stickers.kt` (pack de stickers), `TogetherCallService.kt`
-  (servicio de micrófono para la llamada), `TogetherRoomService.kt`
-  (servicio que mantiene la sala viva con pantalla apagada),
-  `RoomChatLog.kt` (chat persistente por sala), `GifLinks.kt`
-  (resolver enlaces de Tenor/Giphy al GIF real).
-- UI: `TogetherScreen.kt` (cola de sala, typing, stickers, chat, campo del
-  teclado con imágenes, volúmenes de voz, GIFs con reintento),
-  `PlayerPanes.kt` (added-by en Up next), `SettingsScreen.kt` (volumen del
-  sistema).
+- Jam: `Messages.kt`, `RoomSession.kt`, `Together.kt`, `Voice.kt`
+  (ganancia de micro y volumen de voz), `ConnectionPlayer.kt`, `Core.kt`,
+  `AndroidManifest.xml` (core).
+- Nuevos: `Stickers.kt` (pack de stickers + importar carpeta/ruta y
+  WhatsApp), `TogetherCallService.kt` (servicio de micrófono para la
+  llamada), `TogetherRoomService.kt` (servicio que mantiene la sala viva
+  con pantalla apagada), `RoomChatLog.kt` (chat persistente por sala),
+  `GifLinks.kt` (resolver enlaces de Tenor/Giphy al GIF real y BUSCAR
+  GIFs en Tenor sin API).
+- UI: `TogetherScreen.kt` (cola de sala en cajón lateral con riel, chat
+  arriba, hoja de stickers con pestañas y búsqueda de GIFs, campo del
+  teclado con imágenes por los dos caminos, volúmenes de voz, GIFs con
+  reintento), `PlayerPanes.kt` (added-by en Up next), `SettingsScreen.kt`
+  (volumen del sistema).
 
 ## Cómo compilar
 

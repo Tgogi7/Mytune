@@ -179,8 +179,14 @@ class RelayPool(
                 val fresh = synchronized(seen) { seen.put(event.id, Unit) == null }
                 if (fresh) _events.tryEmit(event)
             }
-            "OK" -> if ((msg.getOrNull(2) as? JsonPrimitive)?.content == "false") Log.w(TAG, "$url refused: ${msg.getOrNull(3)}")
-            "NOTICE", "CLOSED" -> Log.w(TAG, "$url: $text")
+            "OK" -> if ((msg.getOrNull(2) as? JsonPrimitive)?.content == "false") {
+                Log.w(TAG, "$url refused: ${msg.getOrNull(3)}")
+                JamLog.event("relay", "$url refused an event: ${msg.getOrNull(3)}")
+            }
+            "NOTICE", "CLOSED" -> {
+                Log.w(TAG, "$url: $text")
+                JamLog.event("relay", "$url said: ${text.take(200)}")
+            }
         }
     }
 

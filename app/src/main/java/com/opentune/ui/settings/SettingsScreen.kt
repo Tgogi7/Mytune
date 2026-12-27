@@ -301,6 +301,13 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                     )
                 }
+                // The jam's own black box (see [JamLog]), when there's anything
+                // in it: near the top of the page, where its whole self can be
+                // seen — weight, the file it travels as, and the forgetting.
+                item(key = "jamlog") { com.opentune.ui.together.JamLogCard() }
+                // The house's own upload server, when one runs (see
+                // [GifLinks.ownHost] and SERVIDOR-DEBIAN.md).
+                item(key = "filehost") { com.opentune.ui.together.FileHostCard() }
                 if (q.isNotEmpty()) {
                     val hits = placed.filter {
                         // In English and in the app's language, so a search in either finds it.

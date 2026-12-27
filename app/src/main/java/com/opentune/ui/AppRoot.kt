@@ -1157,6 +1157,46 @@ fun AppRoot(vm: PlayerViewModel) {
                 ) {
                     PlayerStrip(vm, onExpand = { paneCollapsed = false })
                 }
+
+                // The jam's queue, reachable from any screen while a jam is
+                // on (see [RoomQueueButton]): the same mid-right pill the jam's
+                // own page carries, over whatever the app is showing. On the
+                // jam's page itself, the page's own pill says it instead.
+                val jamRoom by com.opentune.data.together.Together.room.collectAsState()
+                val room = jamRoom
+                if (room != null && room.phase != com.opentune.data.together.Together.Phase.Ended && route != "together") {
+                    // A new line, said out loud — with what it is: words, a
+                    // sticker, a GIF, a voice note — but only of SOMEONE
+                    // ELSE'S sending, and only while no chat is on screen:
+                    // the room's own page is one, the panel's chat another
+                    // (see [Together.chatOnScreen]). Seen already is no news.
+                    val pillContext = androidx.compose.ui.platform.LocalContext.current
+                    val chatShown by com.opentune.data.together.Together.chatOnScreen.collectAsState()
+                    var seen by remember { mutableStateOf(room.chat.size) }
+                    androidx.compose.runtime.LaunchedEffect(room.chat.size, route, chatShown) {
+                        if (route != "together" && !chatShown && room.chat.size > seen) {
+                            val line = room.chat.last()
+                            if (!line.system && !line.mine) {
+                                val what = when {
+                                    line.voice != null -> "a voice note"
+                                    line.sticker != null -> "a sticker"
+                                    line.gif != null -> "a GIF"
+                                    else -> "a message"
+                                }
+                                com.opentune.data.Pills.info(
+                                    com.opentune.i18n.Tr.f("{0} sent {1}", line.name, com.opentune.i18n.Tr.t(what)),
+                                    pillContext,
+                                )
+                            }
+                        }
+                        seen = room.chat.size
+                    }
+                    com.opentune.ui.together.RoomQueueButton(
+                        room,
+                        modifier = Modifier.align(Alignment.CenterEnd)
+                            .padding(end = if (layout.nowPlaying == NowPlaying.STRIP) 84.dp else 8.dp),
+                    )
+                }
             }
 
             // Expanded windows: the player itself, docked on the end edge while a

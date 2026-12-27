@@ -30,8 +30,28 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.layout.offset
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.draw.shadow
+import kotlin.math.roundToInt
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -48,8 +68,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -79,7 +103,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -98,8 +124,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
@@ -128,6 +156,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.opentune.data.settings.AppSettings
 import com.opentune.data.together.GifLinks
+import com.opentune.data.together.JamLog
 import com.opentune.data.together.Member
 import com.opentune.data.together.RoomCode
 import com.opentune.data.together.Stickers
@@ -571,16 +600,27 @@ internal fun RoomView(
 ) {
     val context = LocalContext.current
     val still = AppSettings.ui.collectAsState().value.reduceAnimation
+    // This page IS the chat: said so, so a message arriving on it is no
+    // news (see [Together.chatOnScreen] and AppRoot's pill).
+    androidx.compose.runtime.DisposableEffect(r.code.raw) {
+        Together.pageChat(true)
+        onDispose { Together.pageChat(false) }
+    }
     val density = LocalDensity.current
     val focus = LocalFocusManager.current
     var message by rememberSaveable { mutableStateOf("") }
     var inviting by rememberSaveable(r.code.raw) { mutableStateOf(openInvite) }
     var open by rememberSaveable(r.code.raw) { mutableStateOf(false) }
     var stickersOpen by rememberSaveable { mutableStateOf(false) }
+    // What a message dragged out of the chat answers (see [ChatBubble]); it
+    // rides above the writing box until it's sent or taken back.
+    var replying by remember(r.code.raw) { mutableStateOf<Together.ChatLine?>(null) }
     // The "is writing" sign: said when it starts and when it stops, and again every few
     // seconds while it goes on, so it doesn't fade at the other end of a long thought.
+    // Not too often, though: relays meter the events a key may say, and the
+    // sign is the chattiest thing in the room.
     var writing by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(writing) { while (writing) { delay(3_000); Together.type(true) } }
+    LaunchedEffect(writing) { while (writing) { delay(6_000); Together.type(true) } }
     val stoppedWriting = {
         if (writing) { writing = false; Together.type(false) }
         Unit
@@ -599,29 +639,73 @@ internal fun RoomView(
     val above: Density.() -> Dp = remember(keyboard) {
         { maxOf(page.calculateBottomPadding() - ISLAND_DROP, keyboard.getBottom(this).toDp() + 8.dp, 8.dp) }
     }
+    // The queue drawer opens in its own window now (see [QueueDrawer]), over
+    // everything, so the page's own bounds no longer shape it.
     val listBottom: Density.() -> Dp = remember(island, above) {
         { if (island) above() + islandHeight.value + 16.dp else page.calculateBottomPadding() }
     }
     val listPadding = remember(listBottom, density) { LazyBottomPadding { listBottom(density) } }
-    val last = { (list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0) }
+    // The chat's last line: the room's sections follow the chat now, so the
+    // chat's end isn't the page's end. The header, the code and what's playing
+    // come first; whether the hold note and the waiting requests do, each adds
+    // its own lines before the chat's.
+    val chatEndIndex = 3 + (if (r.holding) 1 else 0) +
+        (if (r.hosting && r.requests.isNotEmpty()) 1 + r.requests.size else 0) + r.chat.size
+    val chatEnd by rememberUpdatedState(chatEndIndex)
     // New messages are followed only by someone already reading the end of
     // the chat, or writing in it, so a room always opens at its top: the
-    // code, the invite and who's in.
-    val atEnd by remember {
+    // code, the invite and what's playing.
+    val atEnd by remember(chatEndIndex) {
         derivedStateOf {
             val seen = list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
-            (list.firstVisibleItemIndex > 0 || list.firstVisibleItemScrollOffset > 0) && seen >= list.layoutInfo.totalItemsCount - 2
+            (list.firstVisibleItemIndex > 0 || list.firstVisibleItemScrollOffset > 0) && seen >= chatEndIndex
         }
     }
     var heard by remember(r.code) { mutableIntStateOf(r.chat.size) }
+    // A finger on the list owns it: while one holds it — reading, choosing,
+    // copying — nothing else moves it, not a new line and not the keyboard
+    // rising. Where the finger leaves it is where it stays.
+    val touching = remember { mutableStateOf(false) }
     LaunchedEffect(r.chat.size) {
         val added = r.chat.size > heard
         heard = r.chat.size
-        if (added && (open || atEnd)) list.animateScrollToItem(last())
+        if (added && (open || atEnd) && !touching.value) list.animateScrollToItem(chatEnd)
     }
+    // Where the chat was left, by the line that was on top of it: the anchor
+    // outlives any remount, so the page being made again opens where it was
+    // left, not at the chat's start.
+    var anchorId by rememberSaveable(r.code.raw) { mutableStateOf<String?>(null) }
+    LaunchedEffect(list.isScrollInProgress) {
+        if (list.isScrollInProgress) return@LaunchedEffect
+        val first = list.layoutInfo.visibleItemsInfo.firstOrNull() ?: return@LaunchedEffect
+        if (first.index > 0) (first.key as? String)?.takeIf { it.isNotEmpty() }?.let { anchorId = it }
+    }
+    LaunchedEffect(r.code.raw, r.chat.isNotEmpty()) {
+        val id = anchorId ?: return@LaunchedEffect
+        val before = 3 + (if (r.holding) 1 else 0) +
+            (if (r.hosting && r.requests.isNotEmpty()) 1 + r.requests.size else 0)
+        val at = r.chat.indexOfFirst { (it.id.ifEmpty { it.at.toString() + ":" + it.text.hashCode() }) == id }
+        if (at > 0) list.scrollToItem(before + at)
+    }
+    // Reading the chat tells its senders: lines on screen are ticked as read
+    // (see [Msg.Read]) — when the page opens, when its end is on screen, and
+    // when something new arrives while it is.
+    LaunchedEffect(r.code) { Together.readChatNow() }
+    LaunchedEffect(atEnd) { if (atEnd) Together.readChatNow() }
+    LaunchedEffect(r.chat.size) { if (open || atEnd) Together.readChatNow() }
     // Open, the newest messages stay in sight as the island and the keyboard rise.
+    // Only as the keyboard RISES, and only while no finger holds the list:
+    // its inset flickers on its own — the clipboard strip, suggestions, a
+    // toolbar coming and going — and chasing every flicker yanked the chat
+    // out from under a finger at work there.
     LaunchedEffect(open, listBottom) {
-        if (open) snapshotFlow { listBottom(density) }.collect { list.scrollToItem(last()) }
+        if (open) {
+            var was = listBottom(density)
+            snapshotFlow { listBottom(density) }.collect { now ->
+                if (now > was && !touching.value) list.scrollToItem(chatEnd)
+                was = now
+            }
+        }
     }
     val close = { open = false; focus.clearFocus() }
     androidx.activity.compose.BackHandler(enabled = open, onBack = close)
@@ -644,14 +728,19 @@ internal fun RoomView(
                     onOpen = { if (it) open = true else close() },
                     message = message,
                     onMessage = { m ->
-                        message = m.take(300)
+                        message = m.take(2000)
                         if (m.isNotBlank() && !writing) { writing = true; Together.type(true) }
                         else if (m.isBlank()) stoppedWriting()
                     },
-                    onSend = { Together.say(message); message = ""; stoppedWriting() },
+                    onSend = {
+                        Together.say(message, reply = replying?.let { Together.replyTo(it) })
+                        replying = null; message = ""; stoppedWriting()
+                    },
                     onStickers = { stickersOpen = true },
                     typing = typing,
                     still = still,
+                    replying = replying,
+                    onReplying = { replying = it },
                     modifier = Modifier.align(Alignment.BottomCenter).bottomPadding(above)
                         .onSizeChanged { islandHeight.value = with(density) { it.height.toDp() } },
                 )
@@ -659,17 +748,33 @@ internal fun RoomView(
         },
     ) {
         LazyColumn(
-            Modifier.fillMaxSize().pointerInput(open) {
-                // A tap on the page, off any button, folds the island away.
-                if (open) detectTapGestures { close() }
-            },
+            Modifier.fillMaxSize()
+                // Whether a finger is on the list, said as it comes and goes
+                // (see [touching]): watched quietly, taking nothing.
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false)
+                        touching.value = true
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                if (!event.changes.any { it.pressed }) break
+                            }
+                        } finally {
+                            touching.value = false
+                        }
+                    }
+                }
+                .pointerInput(open) {
+                    // A tap on the page, off any button, folds the island away.
+                    if (open) detectTapGestures { close() }
+                },
             state = list,
             contentPadding = listPadding,
         ) {
             item { PageHeader(if (r.hosting) "Your room" else com.opentune.i18n.Tr.f("{0}'s room", r.hostName ?: com.opentune.i18n.Tr.t("Friend")), onBack = onBack) }
             item { CodeCard(r, onInvite = { inviting = true }, onCopy = { copyCode(context, r.code) }) }
             item { NowInRoom(r) }
-            item { RoomQueue(r) }
             if (r.holding) {
                 item {
                     Row(
@@ -686,16 +791,24 @@ internal fun RoomView(
                 item { SectionHeader("Asking to join", subtitle = com.opentune.i18n.Tr.f("{0} waiting", r.requests.size)) }
                 items(r.requests.size, key = { "req:" + r.requests[it].id }) { i -> RequestRow(r.requests[i]) }
             }
-            item { SectionHeader("Listening", subtitle = com.opentune.i18n.Tr.f("{0} in the room", r.members.size)) }
-            item { Members(r.members, r.myId, canRemove = r.hosting, speaking = speaking) }
-            item { SectionHeader("Settings") }
-            item { RoomSettings(r) }
-            // The chat comes last, just above the island where you write.
+            // The chat comes first now, right under what's playing: it's the
+            // room's own conversation, and the room's sections follow it down
+            // rather than sitting on top of it (see [chatEnd] for where it ends).
             item { SectionHeader("Chat") }
             if (r.chat.isEmpty()) {
                 item { Text("Say hi.", Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
             }
-            items(r.chat.size) { i -> ChatBubble(r.chat[i]) }
+            // What a line is, dragged sideways, is what it answers: the bubble
+            // itself tells the writing box (see [ChatBubble]). Each line is
+            // keyed by its own name — never its place — so an old line falling
+            // off the end never moves every bubble's key under the reader.
+            items(r.chat, key = { it.id.ifEmpty { it.at.toString() + ":" + it.text.hashCode() } }) { line ->
+                ChatBubble(line, r) { l -> replying = l; open = true }
+            }
+            // What followed the chat down the page — who's listening, the
+            // members, the settings — moved into the queue's drawer (see
+            // [QueueDrawer]): the chat is the page, and everything else is
+            // pulled out when it's wanted, out of the chat's way.
         }
         // The page fades out above the island and is still under it and the
         // dock, so they rest on something rather than hang over the chat.
@@ -715,6 +828,10 @@ internal fun RoomView(
                     },
             )
         }
+        // The room's queue rides in its own window (see [RoomQueueButton]):
+        // the chat owns the page, the queue — and the room's people and
+        // settings — are pulled out when they're wanted.
+        RoomQueueButton(r, speaking, Modifier.align(Alignment.CenterEnd).padding(end = 8.dp))
     }
 }
 
@@ -783,6 +900,9 @@ private fun RoomIsland(
     onStickers: () -> Unit,
     typing: FocusRequester,
     still: Boolean,
+    /** The line being answered, dragged out of the chat (see [ChatBubble]); null for a plain message. */
+    replying: Together.ChatLine? = null,
+    onReplying: (Together.ChatLine?) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -860,6 +980,30 @@ private fun RoomIsland(
             Column {
                 if (live) HearTalk(inCall)
                 Spacer(Modifier.height(if (live) 2.dp else ISLAND_EDGE))
+                // What a drag out of the chat is answering: its author and a
+                // breath of it, until it's sent or taken back.
+                replying?.let { quoted ->
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 2.dp, vertical = 4.dp)
+                            .clip(AppShapes.small)
+                            .background(scheme.surfaceContainerHighest, AppShapes.small)
+                            .padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(Modifier.width(3.dp).height(34.dp).clip(CircleShape).background(avatarColor(quoted.name)))
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(quoted.name, style = MaterialTheme.typography.labelMedium, color = avatarColor(quoted.name), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                quoted.preview(), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        IconButton(onClick = { onReplying(null) }, Modifier.size(34.dp)) {
+                            Icon(ImageVector.vectorResource(AppIcons.Close), "Stop replying", Modifier.size(16.dp), tint = scheme.onSurfaceVariant)
+                        }
+                    }
+                }
                 MessageBox(message, onMessage, onSend, typing, voiceNotes = live, onStickers = onStickers)
                 // Who's writing, right under the box they're writing in. The last sign is
                 // held while it fades out: a leaving AnimatedVisibility composes its content
@@ -1065,7 +1209,7 @@ private fun VoiceVolumes(onDismiss: () -> Unit) {
                 Text("Voices you hear", style = MaterialTheme.typography.bodyMedium)
                 Slider(
                     talk, { Together.setTalkVolume(it) },
-                    valueRange = 0f..2f,
+                    valueRange = 0f..3f,
                 )
                 Text(
                     com.opentune.i18n.Tr.f("{0}% — past 100 they play louder than the phone's call volume", (talk * 100).toInt()),
@@ -1090,20 +1234,61 @@ private fun VoiceVolumes(onDismiss: () -> Unit) {
 }
 
 /** The message box, with send once there's something to send, or the voice note mic. */
+/**
+ * One image on its way to the room, from wherever it came — the pack, a
+ * keyboard, a search. What fits a message (see [Stickers.prepared]) goes
+ * inside it, sealed, the way a sticker should; one too heavy to move inside
+ * it goes by link (see [GifLinks.upload]) whole and moving, the way the GIFs
+ * tab sends its own. Relays throw away oversized messages whole — the
+ * friend's screen shows an empty bubble — so the "too heavy" line is what
+ * keeps a message a message. Only when no host will take it does what fits
+ * go instead. Done off the main thread: a heavy GIF shouldn't stall the
+ * field it was sent from.
+ */
+private fun sendImageToChat(
+    raw: ByteArray,
+    context: android.content.Context,
+    scope: kotlinx.coroutines.CoroutineScope,
+) {
+    scope.launch {
+        val keep = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { Stickers.prepared(raw) }
+        val moving = Stickers.animated(raw)
+        when {
+            // A still picture that wouldn't prepare is no picture at all.
+            keep == null && !moving -> com.opentune.data.Pills.info("Couldn't add that image", context)
+            // A moving one that lost its motion in the preparing — or wouldn't
+            // prepare at all — goes by link, whole and moving.
+            moving && (keep == null || !Stickers.animated(keep)) -> {
+                // A heavy one takes a moment to host: said out loud, so the
+                // send doesn't look lost and go out twice.
+                com.opentune.data.Pills.info("Uploading it…", context)
+                val url = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    GifLinks.upload(raw, if (raw.size > 6 && String(raw, 0, 6, Charsets.US_ASCII) == "GIF89a") "gif" else "webp")
+                }
+                if (url != null) {
+                    Together.say("", gif = url)
+                    com.opentune.data.Pills.info("Sent it moving, by link", context)
+                } else if (keep != null) {
+                    Together.say("", sticker = java.util.Base64.getEncoder().encodeToString(keep))
+                    com.opentune.data.Pills.info("Couldn't host it: sent it still", context)
+                } else {
+                    com.opentune.data.Pills.info("Couldn't add that image", context)
+                }
+            }
+            else -> Together.say("", sticker = java.util.Base64.getEncoder().encodeToString(keep!!))
+        }
+    }
+}
+
 @Composable
 private fun MessageBox(message: String, onChange: (String) -> Unit, onSend: () -> Unit, typing: FocusRequester, voiceNotes: Boolean, onStickers: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
     val recording by Together.recording.collectAsState()
     val context = LocalContext.current
-    // A keyboard's sticker or GIF: squeezed into what a message can carry (see
-    // Stickers.prepared), which a moving one too heavy to move doesn't survive —
-    // that goes as a still, and says so.
-    fun sendImage(raw: ByteArray) {
-        val keep = Stickers.prepared(raw)
-        if (keep == null) { com.opentune.data.Pills.info("Couldn't add that image", context); return }
-        if (Stickers.animated(raw) && !Stickers.animated(keep)) com.opentune.data.Pills.info("Sent it still — it was too heavy to move", context)
-        Together.say("", sticker = java.util.Base64.getEncoder().encodeToString(keep))
-    }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    // A keyboard's sticker or GIF, or one from this phone's pack: one way
+    // for all of them — see [sendImageToChat].
+    fun sendImage(raw: ByteArray) = sendImageToChat(raw, context, scope)
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
         // Stickers and GIFs, from the phone's own pack.
         IconButton(onClick = onStickers, Modifier.size(ISLAND_ROW)) {
@@ -1216,22 +1401,89 @@ private class ImageEditText(
                 (keyEvent?.action == android.view.KeyEvent.ACTION_DOWN && keyEvent.keyCode == android.view.KeyEvent.KEYCODE_ENTER)
             if (pressed) { calls.send(); true } else false
         }
+        // The newer keyboards' way of handing images over (and the system's, for what's
+        // pasted or dragged in): the view itself is asked, not the input connection.
+        androidx.core.view.ViewCompat.setOnReceiveContentListener(this, IMAGE_TYPES) { _, payload ->
+            val offered = payload.clip
+            var took = false
+            for (i in 0 until offered.itemCount) {
+                val item = offered.getItemAt(i)
+                if (item.uri != null && take(item.uri)) took = true
+            }
+            if (took) {
+                // An image was taken, and with it the whole offer: a keyboard's
+                // leftover text is the picture's own link, which would otherwise sit
+                // typed in the field as a second message waiting to happen.
+                null
+            } else {
+                payload
+            }
+        }
     }
 
     override fun onCreateInputConnection(outAttrs: android.view.inputmethod.EditorInfo): android.view.inputmethod.InputConnection? {
         val ic = super.onCreateInputConnection(outAttrs)
-        androidx.core.view.inputmethod.EditorInfoCompat.setContentMimeTypes(
-            outAttrs,
-            arrayOf("image/gif", "image/webp", "image/png", "image/jpeg"),
-        )
-        return ic?.let {
-            androidx.core.view.inputmethod.InputConnectionCompat.createWrapper(it, outAttrs) { input, _, _ ->
-                // A keyboard's sticker or GIF: read here and handed on; true is what
-                // tells the keyboard it was taken, and keeps it offering them.
-                val bytes = runCatching { context.contentResolver.openInputStream(input.contentUri)?.use { s -> s.readBytes() } }.getOrNull()
-                if (bytes == null) false else { calls.image(bytes); true }
+        androidx.core.view.inputmethod.EditorInfoCompat.setContentMimeTypes(outAttrs, IMAGE_TYPES)
+        if (ic == null) return null
+        return androidx.core.view.inputmethod.InputConnectionCompat.createWrapper(ic, outAttrs) { input, flags, _ ->
+            // Some keyboards hand the image over without the read already granted;
+            // asking for it is what lets the read through. True is what tells the
+            // keyboard it was taken, and keeps it offering.
+            if (flags and androidx.core.view.inputmethod.InputConnectionCompat.INPUT_CONTENT_GRANT_READ_URI_PERMISSION == 0) {
+                runCatching { input.requestPermission() }
             }
+            take(input.contentUri)
         }
+    }
+
+    /** Reads the image at [uri] from whoever offered it; null when it can't be read. */
+    private fun read(uri: android.net.Uri): ByteArray? =
+        runCatching { context.contentResolver.openInputStream(uri)?.use { it.readBytes() } }.getOrNull()
+
+    /**
+     * An offered image, read and handed to the room; true when taken. The
+     * same image arriving twice (some keyboards offer it through both of the
+     * channels above) is taken once — a repeat within a few seconds isn't a
+     * second message, and one whose read fails right after a good take is
+     * the duplicate (its grant doesn't reach this channel): quietly nothing.
+     * A read that fails on its own says NOT taken — telling the keyboard
+     * otherwise would swallow the image when it was about to hand it over
+     * again, through the other channel that does work.
+     */
+    private fun take(uri: android.net.Uri?): Boolean {
+        if (uri == null) return false
+        val now = System.currentTimeMillis()
+        if (tookAt?.first == uri.toString() && now - (tookAt?.second ?: 0) < 3_000) return true
+        val bytes = read(uri)
+        if (bytes != null && bytes.isNotEmpty()) {
+            tookAt = uri.toString() to now
+            calls.image(bytes)
+            return true
+        }
+        if (tookAt != null && now - (tookAt?.second ?: 0) < 8_000) return true
+        // A quiet retry, for when the grant was only slow to land. The
+        // keyboard's other channel may hand the same image over meanwhile:
+        // one image, one message — the retry keeps quiet for a repeat of
+        // what just went out.
+        val triedAt = now
+        Thread {
+            Thread.sleep(300)
+            val again = read(uri)
+            if (again != null && again.isNotEmpty() && (tookAt == null || triedAt - (tookAt?.second ?: 0) >= 8_000)) {
+                tookAt = uri.toString() to System.currentTimeMillis()
+                calls.image(again)
+            } else if (again == null || again.isEmpty()) {
+                com.opentune.data.together.JamLog.event("keyboard", "read failed for ${uri.scheme ?: "?"} offer")
+            }
+        }.start()
+        return false
+    }
+
+    /** The last image taken, and when: see [take]. */
+    private var tookAt: Pair<String, Long>? = null
+
+    private companion object {
+        val IMAGE_TYPES = arrayOf("image/gif", "image/webp", "image/png", "image/jpeg")
     }
 }
 
@@ -1381,38 +1633,598 @@ private fun NowInRoom(r: Together.Room) {
 }
 
 /**
- * The room's queue: everything to come, each in its place with who put it
- * there. The host (or anyone, when the room is open) moves songs up and down
- * and takes them out; guests ask the host, who does it and tells everyone.
+ * The room's queue, tucked away: a horizontal pill at the middle of the
+ * right edge, where the chat's field and its keyboard never sit, with
+ * what's waiting inside it. Tapping it pulls the queue out in a window of
+ * its own (see [QueuePanel]) — over the chat, the playback panel, the
+ * dock, over every screen the app might be showing.
  */
 @Composable
-private fun RoomQueue(r: Together.Room) {
-    if (r.queue.isEmpty()) return
-    val canEdit = r.hosting || r.open
-    Column(Modifier.padding(vertical = GAP).roomCard().padding(vertical = 8.dp)) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("Room queue", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            Text(com.opentune.i18n.Tr.f("{0} songs", r.queue.size), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+fun RoomQueueButton(r: Together.Room, speaking: Set<String> = emptySet(), modifier: Modifier = Modifier) {
+    var open by rememberSaveable(r.code.raw) { mutableStateOf(false) }
+    if (open) QueuePanel(r, speaking) { open = false }
+    Row(
+        modifier
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.surfaceContainerHighest, CircleShape)
+            .clickable { open = true }
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(ImageVector.vectorResource(AppIcons.QueueMusic), null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+        Spacer(Modifier.width(6.dp))
+        Text("${r.queue.size}", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.width(4.dp))
+        Icon(ImageVector.vectorResource(AppIcons.KeyboardArrowLeft), "Open the queue", Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+/**
+ * The room's drawer, in a window of its own: over the chat, over the
+ * playback panel, over the dock — the queue, the people, the settings, and
+ * — from anywhere but the room's own page, where the chat already is — the
+ * chat itself, one panel pulled from any screen while the jam is on.
+ * Tapping away from it closes it; Back steps from the chat back to the
+ * queue, and out of the panel altogether.
+ */
+@Composable
+fun QueuePanel(r: Together.Room, speaking: Set<String> = emptySet(), onDismiss: () -> Unit) {
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = onDismiss,
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+    ) {
+        val scheme = MaterialTheme.colorScheme
+        // The panel's own two sides: the queue, and the chat for whoever is
+        // somewhere else in the app with the jam on. Which side is showing
+        // says whether a message arriving is news (see [Together.chatOnScreen]).
+        var chatOpen by rememberSaveable(r.code.raw) { mutableStateOf(false) }
+        androidx.activity.compose.BackHandler(chatOpen) { chatOpen = false }
+        androidx.compose.runtime.LaunchedEffect(chatOpen) { Together.panelChat(chatOpen) }
+        androidx.compose.runtime.DisposableEffect(r.code.raw) { onDispose { Together.panelChat(false) } }
+        // The empty part of the screen, tapped, closes the drawer; the panel
+        // itself takes its own taps quietly. The panel lays itself out over
+        // the keyboard as well (see [DialogProperties]): its writing box and
+        // its buttons stay in reach while one types, and the sticker sheet
+        // opens above everything, the keyboard gone.
+        val quiet = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+        val focus = LocalFocusManager.current
+        Box(Modifier.fillMaxSize().systemBarsPadding().imePadding().clickable { onDismiss() }) {
+            Box(
+                Modifier
+                    .align(Alignment.CenterEnd)
+                    .fillMaxHeight()
+                    .fillMaxWidth(0.88f)
+                    .background(scheme.surfaceContainerHigh, RoundedCornerShape(topStart = 24.dp, bottomStart = 24.dp))
+                    .clickable(interactionSource = quiet, indication = null) {},
+            ) {
+                Column(Modifier.fillMaxSize().padding(vertical = 8.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            ImageVector.vectorResource(if (chatOpen) AppIcons.Chat else AppIcons.QueueMusic), null,
+                            Modifier.size(20.dp), tint = scheme.primary,
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            if (chatOpen) "Chat" else "Room queue", Modifier.weight(1f),
+                            style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
+                        )
+                        if (!chatOpen) Text(com.opentune.i18n.Tr.f("{0} songs", r.queue.size), style = MaterialTheme.typography.labelMedium, color = scheme.onSurfaceVariant)
+                        Spacer(Modifier.width(8.dp))
+                        IconButton(onClick = onDismiss, Modifier.size(36.dp)) {
+                            Icon(ImageVector.vectorResource(AppIcons.KeyboardArrowRight), "Close", tint = scheme.onSurfaceVariant)
+                        }
+                    }
+                    // What the room is hearing right now, said plainly: which
+                    // song, who put it there, and where in it the room is.
+                    NowPlayingHeader(r)
+                    // The queue with the room's people and settings — or the
+                    // chat itself, a whole one: the people, the call and the
+                    // settings above the writing box, the way a message app
+                    // lays a chat out.
+                    if (chatOpen) {
+                        // What the panel's chat is answering, and its stickers,
+                        // kept here so the composer below can see them. The
+                        // keyboard goes with the sheet's opening: the sheet
+                        // takes the screen whole, the way a message app swaps
+                        // the keyboard for its sticker panel.
+                        var replying by remember(r.code.raw) { mutableStateOf<Together.ChatLine?>(null) }
+                        var stickersOpen by rememberSaveable { mutableStateOf(false) }
+                        if (stickersOpen) StickerSheet(onDismiss = { stickersOpen = false })
+                        ChatInPanel(
+                            r, replying,
+                            onReplying = { replying = it },
+                            onSettings = { chatOpen = false },
+                            modifier = Modifier.weight(1f),
+                        )
+                        PanelComposer(
+                            r, replying, { replying = null },
+                            onStickers = { focus.clearFocus(); stickersOpen = true },
+                        )
+                    } else {
+                        // The queue's own side, in one scroll — a scroll that
+                        // steps aside while a song is carried by its handle
+                        // (see [QueueInPanel]): the carry never becomes a
+                        // scroll, and the scroll never steals a carry.
+                        val scroll = rememberScrollState()
+                        var carrying by remember { mutableStateOf(false) }
+                        var viewTop by remember { mutableFloatStateOf(0f) }
+                        var viewBottom by remember { mutableFloatStateOf(0f) }
+                        Column(
+                            Modifier
+                                .weight(1f)
+                                .onGloballyPositioned {
+                                    viewTop = it.boundsInRoot().top
+                                    viewBottom = it.boundsInRoot().bottom
+                                }
+                                .verticalScroll(scroll, enabled = !carrying),
+                        ) {
+                            if (r.queue.isEmpty()) {
+                                Text(
+                                    "Nothing coming up. Songs added from any song's menu land here.",
+                                    Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = scheme.onSurfaceVariant,
+                                )
+                            } else {
+                                QueueInPanel(r, scroll, { viewTop to viewBottom }) { carrying = it }
+                            }
+                            SectionHeader("Listening", subtitle = com.opentune.i18n.Tr.f("{0} in the room", r.members.size))
+                            Members(r.members, r.myId, canRemove = r.hosting, speaking = speaking)
+                            // The call, here too: the chat's own tab carries it
+                            // as well (see [ChatInPanel]) — either way to hand.
+                            if (r.phase == Together.Phase.Live) {
+                                Row(Modifier.padding(horizontal = 20.dp, vertical = 2.dp)) {
+                                    TalkButtons(Together.inCall.collectAsState().value)
+                                }
+                            }
+                            SectionHeader("Settings")
+                            RoomSettings(r, Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
+                            Spacer(Modifier.height(12.dp))
+                        }
+                        // The chat, from wherever in the app the jam left off.
+                        val unread = r.chat.count { !it.mine && !it.system && it.id.isNotEmpty() && it.id !in r.readMine }
+                        FilledTonalButton(
+                            onClick = { chatOpen = true },
+                            Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp),
+                        ) {
+                            Icon(ImageVector.vectorResource(AppIcons.Chat), null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                if (unread > 0) com.opentune.i18n.Tr.f("Chat — {0} new", unread) else "Chat",
+                                Modifier.weight(1f),
+                            )
+                            Icon(ImageVector.vectorResource(AppIcons.KeyboardArrowLeft), null, Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
         }
-        r.queue.forEachIndexed { i, t ->
-            QueueRowRoom(i, t, canEdit, last = i == r.queue.lastIndex)
-            if (i != r.queue.lastIndex) RowDivider()
+    }
+}
+
+/**
+ * What's playing in the room, at the top of the queue's panel: the song,
+ * who put it there (nothing, when it arrived on its own — a radio rolling
+ * on), and how far in the room is. No controls: it says, it doesn't steer.
+ */
+@Composable
+private fun NowPlayingHeader(r: Together.Room) {
+    val t = r.track ?: return
+    val scheme = MaterialTheme.colorScheme
+    // The room's place in the song, read between the host's heartbeats so the
+    // bar walks instead of stepping.
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(r.playing) {
+        while (true) {
+            now = System.currentTimeMillis()
+            kotlinx.coroutines.delay(if (r.playing) 500 else java.lang.Long.MAX_VALUE)
         }
-        if (!canEdit) {
+    }
+    val total = remember(t.length) { t.length?.let { l -> l.split(":").fold(0L) { acc, s -> acc * 60 + (s.toLongOrNull() ?: 0L) } * 1000 } ?: 0L }
+    val at = r.nowMs(now).coerceAtLeast(0)
+    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Artwork(t.thumb, Modifier.size(44.dp), AppShapes.small)
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(t.title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    t.by?.let { by ->
+                        Box(Modifier.clip(CircleShape).background(avatarColor(by)).padding(horizontal = 7.dp, vertical = 1.dp)) {
+                            Text(by, style = MaterialTheme.typography.labelSmall, color = Color(0xFF0B0B10), maxLines = 1)
+                        }
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(
+                        if (r.hostPrivate) com.opentune.i18n.Tr.t("Playing something of their own") else t.artist,
+                        style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (total > 0 && !r.hostPrivate) {
+                    Spacer(Modifier.height(6.dp))
+                    Box(Modifier.fillMaxWidth().height(3.dp).clip(CircleShape).background(scheme.surfaceContainerHighest)) {
+                        Box(
+                            Modifier.fillMaxWidth((at.toFloat() / total).coerceIn(0f, 1f)).fillMaxHeight()
+                                .clip(CircleShape).background(scheme.primary),
+                        )
+                    }
+                }
+            }
+            if (total > 0 && !r.hostPrivate) {
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    com.opentune.i18n.Tr.f("{0} / {1}", clock(at), t.length ?: ""),
+                    style = MaterialTheme.typography.labelSmall, color = scheme.onSurfaceVariant,
+                )
+            }
+        }
+        RowDivider()
+    }
+}
+
+/** Milliseconds as m:ss, the way a player says them. */
+private fun clock(ms: Long): String {
+    val s = ms / 1000
+    return "${s / 60}:${(s % 60).toString().padStart(2, '0')}"
+}
+
+/**
+ * The room's queue, in the panel: each row with a handle (see
+ * [QueueRowRoom]) in place of the old up-and-down arrows, so a song moves
+ * from anywhere in the queue to anywhere else in one drag.
+ */
+@Composable
+private fun QueueInPanel(
+    r: Together.Room,
+    scroll: ScrollState,
+    viewport: () -> Pair<Float, Float>,
+    onCarrying: (Boolean) -> Unit,
+) {
+    // A local copy of the order, so a drag can move rows before the room
+    // hears of it; it follows the room whenever no drag is going on.
+    val order = remember { mutableStateListOf<Int>() }
+    var dragging by remember { mutableStateOf<Int?>(null) }
+    var dragY by remember { mutableFloatStateOf(0f) }
+    // The row being carried, measured as it is: songs step by their own
+    // height, whatever the row happens to be, not a guessed one.
+    var rowPx by remember { mutableFloatStateOf(0f) }
+    // Where the carried row sits on screen — its own place, reported as it
+    // moves (see [QueueRowRoom]) — so the scroll can walk along under it.
+    val carriedY = remember { mutableFloatStateOf(Float.NaN) }
+    LaunchedEffect(r.queue) {
+        if (dragging == null) { order.clear(); order.addAll(r.queue.indices) }
+    }
+    fun stepThrough(idx: Int) {
+        val at = order.indexOf(idx)
+        if (at < 0 || rowPx <= 0f) return
+        val steps = (dragY / rowPx).roundToInt()
+        val target = (at + steps).coerceIn(0, order.lastIndex)
+        if (target != at) {
+            order.add(target, order.removeAt(at))
+            dragY -= (target - at) * rowPx
+        }
+    }
+    // The carry: while a row is held against the top or the bottom of the
+    // panel's scroll, the scroll walks that way — the row held still under
+    // the finger while the list slides beneath it, so a song is carried any
+    // distance in one go, and the order keeps being made as it goes (see
+    // [stepThrough]).
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    LaunchedEffect(dragging) {
+        val idx = dragging ?: return@LaunchedEffect
+        val band = with(density) { 96.dp.toPx() }
+        while (true) {
+            androidx.compose.runtime.withFrameNanos { }
+            val y = carriedY.floatValue
+            if (y.isNaN()) continue
+            val (top, bottom) = viewport()
+            val dy = when {
+                y < top + band -> (y - top - band) * 0.2f
+                y > bottom - band -> (y - bottom + band) * 0.2f
+                else -> 0f
+            }
+            if (dy != 0f) {
+                val walked = scroll.scrollBy(dy)
+                // The list slid; the row stays where the finger holds it, so
+                // what it slid by becomes part of the carry.
+                dragY += walked
+                stepThrough(idx)
+            }
+        }
+    }
+    order.forEachIndexed { place, idx ->
+        val t = r.queue.getOrNull(idx) ?: return@forEachIndexed
+        QueueRowRoom(
+            place, t, r.hosting || r.open, last = place == order.lastIndex,
+            held = idx == dragging, lift = if (idx == dragging) dragY else 0f,
+            onHold = { dragging = idx; carriedY.floatValue = Float.NaN; onCarrying(true) },
+            onRowHeight = { rowPx = it },
+            onRowY = { y -> carriedY.floatValue = y },
+            onDrag = { dy -> dragY += dy; stepThrough(idx) },
+            onDrop = {
+                val to = order.indexOf(idx)
+                if (to != idx) Together.moveSong(idx, to)
+                dragging = null
+                dragY = 0f
+                onCarrying(false)
+            },
+        )
+        if (place != order.lastIndex) RowDivider()
+    }
+}
+
+/**
+ * The chat inside the queue's panel (see [QueuePanel]) — a whole chat, the
+ * way a message app lays one out: who's in the room and the call above it,
+ * the last read lines with every unread one under them (thirty read now,
+ * so a conversation scrolls like a conversation), each of them answering,
+ * reacting and copying under a held finger — and the writing box lives
+ * below the chat itself (see [PanelComposer]), not behind it.
+ */
+@Composable
+private fun ChatInPanel(
+    r: Together.Room,
+    replying: Together.ChatLine?,
+    onReplying: (Together.ChatLine?) -> Unit,
+    onSettings: () -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
+    // The last thirty lines this phone has read, and every unread one — the
+    // whole of what hasn't been seen, so nothing is missed, without dragging
+    // the whole conversation along.
+    val lines = remember(r.chat, r.readMine) {
+        val out = mutableListOf<Together.ChatLine>()
+        var kept = 0
+        for (line in r.chat.asReversed()) {
+            val read = line.mine || line.system || line.id.isEmpty() || line.id in r.readMine
+            if (!read) out += line
+            else if (kept < 30) { out += line; kept++ }
+        }
+        out.asReversed()
+    }
+    val list = androidx.compose.foundation.lazy.rememberLazyListState()
+    // Open, it's read — and stays read as the room goes on talking while the
+    // panel is open (see [Msg.Read]).
+    LaunchedEffect(r.chat.size) { Together.readChatNow() }
+    // Opened on the conversation's end, like a message app; new lines land
+    // in sight rather than quietly below the fold.
+    LaunchedEffect(r.code.raw, lines.isEmpty()) { if (lines.isNotEmpty()) list.scrollToItem(lines.lastIndex) }
+    LaunchedEffect(r.chat.size) { if (lines.isNotEmpty()) list.animateScrollToItem(lines.lastIndex) }
+    Column(modifier.fillMaxWidth()) {
+        // Who's here, the call, and the room's settings — the chat's own
+        // header, as a message app lays it: people first, the tools after.
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Faces(r.members, emptySet())
+            Spacer(Modifier.width(8.dp))
             Text(
-                "Only the host can change the order.",
-                Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-                style = MaterialTheme.typography.bodySmall,
+                com.opentune.i18n.Tr.f("{0} in the room", r.members.size),
+                Modifier.weight(1f),
+                style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+            if (r.phase == Together.Phase.Live) TalkButtons(Together.inCall.collectAsState().value)
+            else Spacer(Modifier.width(8.dp))
+            // The room's settings live in the queue's tab: a gear in the chat's
+            // own header walks there, so the chat never has to be left for them.
+            IconButton(onClick = onSettings, Modifier.size(34.dp)) {
+                Icon(ImageVector.vectorResource(AppIcons.Tune), "Settings", Modifier.size(17.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        HorizontalDivider(color = MaterialTheme.colorScheme.surfaceContainerHighest)
+        if (lines.isEmpty()) {
+            Text(
+                "Nothing said yet in this room.",
+                Modifier.padding(horizontal = 20.dp, vertical = 16.dp),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else {
+            LazyColumn(
+                Modifier.weight(1f).fillMaxWidth(),
+                state = list,
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = 6.dp),
+            ) {
+                items(lines, key = { it.id.ifEmpty { it.at.toString() + ":" + it.text.hashCode() } }) { line ->
+                    ChatBubble(line, r) { l -> onReplying(l) }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * The panel chat's writing box (see [ChatInPanel]): what it answers above
+ * it, stickers to hand, and the line itself — the same box the room's own
+ * page carries, sized for the panel it lives in.
+ */
+@Composable
+private fun PanelComposer(
+    r: Together.Room,
+    replying: Together.ChatLine?,
+    onReplying: (Together.ChatLine?) -> Unit,
+    onStickers: () -> Unit = {},
+) {
+    var text by rememberSaveable { mutableStateOf("") }
+    // The "is writing" sign: said when it starts and when it stops, and
+    // again every few seconds while it goes on (see the room's own box).
+    var writing by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(writing) { while (writing) { delay(6_000); Together.type(true) } }
+    val stopped = { if (writing) { writing = false; Together.type(false) }; Unit }
+    val send = {
+        Together.say(text, reply = replying?.let { Together.replyTo(it) })
+        text = ""; onReplying(null); stopped()
+    }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
+        replying?.let { quoted ->
+            Row(
+                Modifier.fillMaxWidth().padding(vertical = 2.dp)
+                    .clip(AppShapes.small)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHighest, AppShapes.small)
+                    .padding(start = 10.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.width(3.dp).height(30.dp).clip(CircleShape).background(avatarColor(quoted.name)))
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(quoted.name, style = MaterialTheme.typography.labelMedium, color = avatarColor(quoted.name), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(quoted.preview(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                IconButton(onClick = { onReplying(null) }, Modifier.size(32.dp)) {
+                    Icon(ImageVector.vectorResource(AppIcons.Close), "Stop replying", Modifier.size(15.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onStickers, Modifier.size(38.dp)) {
+                Icon(ImageVector.vectorResource(AppIcons.Image), "Stickers", tint = MaterialTheme.colorScheme.primary)
+            }
+            BasicTextField(
+                text,
+                { m ->
+                    text = m.take(2000)
+                    if (m.isNotBlank() && !writing) { writing = true; Together.type(true) }
+                    else if (m.isBlank()) stopped()
+                },
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                keyboardActions = KeyboardActions(onDone = { send() }),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(44.dp)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHighest, CircleShape),
+                decorationBox = { field ->
+                    Box(Modifier.padding(horizontal = 18.dp), contentAlignment = Alignment.CenterStart) { field() }
+                },
+            )
+            Spacer(Modifier.width(6.dp))
+            FilledIconButton(onClick = send, Modifier.size(40.dp), enabled = text.isNotBlank() || replying != null) {
+                Icon(ImageVector.vectorResource(AppIcons.Send), "Send")
+            }
+        }
+        // Who's writing, right under the box they're writing in (see the
+        // room's own box): the last sign is held while it fades out, so a
+        // leaving text never reads an empty list.
+        val writers = r.members.filter { it.id in r.typing && it.id != r.myId }.map { it.name }
+        val writing = when (writers.size) {
+            0 -> null
+            1 -> com.opentune.i18n.Tr.f("{0} is writing…", writers[0])
+            2 -> com.opentune.i18n.Tr.f("{0} and {1} are writing…", writers[0], writers[1])
+            else -> com.opentune.i18n.Tr.f("{0} and {1} more are writing…", writers[0], writers.size - 1)
+        }
+        var heldWriting by remember { mutableStateOf("") }
+        if (writing != null) heldWriting = writing
+        androidx.compose.animation.AnimatedVisibility(writing != null) {
+            Text(
+                heldWriting,
+                Modifier.padding(start = 10.dp, bottom = 4.dp),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary,
             )
         }
     }
 }
 
-/** One song waiting in the room's queue: its place, itself, who added it, and the buttons that move and take it out. */
+/**
+ * One song waiting in the room's queue: its place, itself, who added it,
+ * and a handle (see [QueueInPanel]) that carries it anywhere in one drag —
+ * up, down, as far as the finger goes, the list walking along when the carry
+ * reaches its ends. The handle owns its touch whole (the press itself is
+ * claimed, so the scroll behind never takes the gesture for its own), and
+ * where it's let go is where the song stays. The handle only shows where
+ * dragging does something (see [Room.open], [Room.hosting]); otherwise a
+ * number says the place.
+ */
 @Composable
-private fun QueueRowRoom(place: Int, t: Track, canEdit: Boolean, last: Boolean) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+private fun QueueRowRoom(
+    place: Int,
+    t: Track,
+    canEdit: Boolean,
+    last: Boolean,
+    held: Boolean = false,
+    lift: Float = 0f,
+    onHold: () -> Unit = {},
+    onRowHeight: (Float) -> Unit = {},
+    onRowY: (Float) -> Unit = {},
+    onDrag: (Float) -> Unit = {},
+    onDrop: () -> Unit = {},
+) {
+    val haptics = com.opentune.ui.components.rememberHaptics()
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .zIndex(if (held) 1f else 0f)
+            // While held, the row goes where the finger takes it as a real
+            // move of its own — not a mere paint — so its place on screen
+            // (see [onRowY]) is the truth the carry walks by.
+            .onGloballyPositioned {
+                if (held) {
+                    onRowHeight(it.size.height.toFloat())
+                    onRowY(it.boundsInRoot().top)
+                }
+            }
+            .offset { IntOffset(0, if (held) lift.roundToInt() else 0) }
+            .shadow(if (held) 8.dp else 0.dp, AppShapes.small)
+            .padding(horizontal = 16.dp, vertical = 4.dp)
+            .graphicsLayer {
+                val rise = if (held) 1.03f else 1f
+                scaleX = rise; scaleY = rise
+            }
+            .background(if (held) MaterialTheme.colorScheme.surfaceContainerHigh else Color.Transparent, AppShapes.small),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (canEdit) {
+            // The handle, then the number: which song it is stays said (the
+            // number was always good), and the handle beside it carries it.
+            Box(
+                Modifier.size(22.dp).clip(CircleShape)
+                    .pointerInput(t.id) {
+                        awaitEachGesture {
+                            // The whole carry belongs to the handle alone: the
+                            // press itself is claimed, so the list under it can
+                            // never take the gesture for a scroll — the row
+                            // follows the finger from the first pixel, up or
+                            // down, as far as it's carried.
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            down.consume()
+                            onHold()
+                            var carried = false
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    event.changes.forEach { change ->
+                                        val delta = change.positionChange()
+                                        if (delta != Offset.Zero) {
+                                            change.consume()
+                                            if (!carried) { carried = true; haptics.tick() }
+                                            onDrag(delta.y)
+                                        }
+                                    }
+                                    if (!event.changes.any { it.pressed }) break
+                                }
+                            } finally {
+                                onDrop()
+                            }
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    ImageVector.vectorResource(AppIcons.DragHandle), "Drag to move",
+                    Modifier.size(15.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Spacer(Modifier.width(6.dp))
+        }
         Text("${place + 1}", Modifier.width(22.dp), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
         Artwork(t.thumb, Modifier.size(42.dp), AppShapes.small)
         Spacer(Modifier.width(12.dp))
@@ -1428,16 +2240,8 @@ private fun QueueRowRoom(place: Int, t: Track, canEdit: Boolean, last: Boolean) 
                 }
             }
         }
-        if (canEdit) {
-            IconButton(onClick = { Together.moveSong(place, place - 1) }, enabled = place > 0, modifier = Modifier.size(36.dp)) {
-                Icon(ImageVector.vectorResource(AppIcons.KeyboardArrowUp), "Move up")
-            }
-            IconButton(onClick = { Together.moveSong(place, place + 1) }, enabled = !last, modifier = Modifier.size(36.dp)) {
-                Icon(ImageVector.vectorResource(AppIcons.ExpandMore), "Move down")
-            }
-            IconButton(onClick = { Together.removeSong(t) }, modifier = Modifier.size(36.dp)) {
-                Icon(ImageVector.vectorResource(AppIcons.DeleteOutline), "Remove from the queue", tint = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
+        IconButton(onClick = { Together.removeSong(t) }, modifier = Modifier.size(36.dp)) {
+            Icon(ImageVector.vectorResource(AppIcons.DeleteOutline), "Remove from the queue", tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
@@ -1474,89 +2278,308 @@ private fun StickerSheet(onDismiss: () -> Unit) {
     }
     var gifUrl by remember { mutableStateOf("") }
     var resolving by remember { mutableStateOf(false) }
+    // The two ways of saying something without words: this phone's own pack,
+    // and GIFs found by searching, without touching a link.
+    var tab by rememberSaveable { mutableIntStateOf(0) }
+    var query by rememberSaveable { mutableStateOf("") }
+    var results by remember { mutableStateOf<List<String>>(emptyList()) }
+    // How deep into the search the sheet already is — the last page's own
+    // "next" token — and whether there's more to bring (see [GifLinks.searchPage]).
+    var gifPos by remember { mutableStateOf<String?>(null) }
+    var gifMore by remember { mutableStateOf(false) }
+    var searching by remember { mutableStateOf(false) }
+    // A folder's own path, typed by hand: for phones whose folder picker won't
+    // pick folders (MIUI's file manager among them).
+    var folderPath by rememberSaveable { mutableStateOf("") }
     fun send(bytes: ByteArray) {
         onDismiss()
-        Together.say("", sticker = java.util.Base64.getEncoder().encodeToString(bytes))
+        sendImageToChat(bytes, context, scope)
+    }
+    fun importDone(n: Int) {
+        com.opentune.data.Pills.info(
+            when {
+                n == 1 -> "1 sticker added"
+                n == 0 -> "Nothing to add there"
+                else -> com.opentune.i18n.Tr.f("{0} stickers added", n)
+            },
+            context,
+        )
+    }
+    fun findGifs() {
+        if (searching || query.isBlank()) return
+        searching = true
+        scope.launch {
+            // The first page, and where the one after it waits: the search's
+            // own token, kept for the grid's end to take up (see
+            // [GifLinks.searchPage]).
+            gifPos = null
+            val first = GifLinks.searchPage(query, null)
+            results = first?.gifs ?: emptyList()
+            gifPos = first?.next
+            gifMore = first?.next != null
+            searching = false
+        }
+    }
+    fun moreGifs() {
+        if (searching || !gifMore || query.isBlank()) return
+        searching = true
+        scope.launch {
+            val page = GifLinks.searchPage(query, gifPos)
+            if (page == null || page.gifs.isEmpty()) gifMore = false
+            else {
+                // What this page had that the search hadn't already shown: a
+                // page sometimes carries a picture the last one did too.
+                gifPos = page.next
+                gifMore = page.next != null
+                results = results + page.gifs.filter { it !in results }
+            }
+            searching = false
+        }
     }
     com.opentune.ui.components.FloatingDialog(
         onDismissRequest = onDismiss,
         title = { Text("Stickers") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(
-                    "Tap one to send it. Stickers live on this phone and go with each message, sealed like the chat.",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                if (pack.isEmpty()) {
-                    Text(
-                        "Nothing imported yet. Sticker apps' files, saved GIFs, any picture: Import adds them here.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("Stickers", "GIFs").forEachIndexed { i, label ->
+                        val chosen = tab == i
+                        val ink = if (chosen) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
+                        Row(
+                            Modifier.clip(CircleShape)
+                                .background(if (chosen) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHighest)
+                                .clickable { tab = i }
+                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                ImageVector.vectorResource(if (i == 0) AppIcons.Image else AppIcons.Search),
+                                null, Modifier.size(16.dp), tint = ink,
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(label, style = MaterialTheme.typography.labelLarge, color = ink)
+                        }
+                    }
+                }
+                if (tab == 0) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "Tap one to send it. Stickers live on this phone and go with each message, sealed like the chat.",
+                            Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        // The pack's own count, said out loud: what's in it can
+                        // be told from what only seems to be.
+                        Text(
+                            com.opentune.i18n.Tr.f("{0} here", pack.size),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (pack.isEmpty()) {
+                        Text(
+                            "Nothing imported yet. Sticker apps' files, saved GIFs, any picture: Import adds them here.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        // The pack's own window: bounded, and scrolling on its
+                        // own, so a pack of any size stays inside the sheet
+                        // with everything else still reachable below it.
+                        LazyVerticalGrid(
+                            GridCells.Fixed(4),
+                            Modifier.fillMaxWidth().heightIn(max = 340.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            items(pack, key = { it.id }) { s ->
+                                StickerFromFile(s, Modifier) { send(it) }
+                            }
+                        }
+                    }
+                    Button(onClick = {
+                        pick.launch(arrayOf("image/*"))
+                    }, Modifier.fillMaxWidth()) {
+                        Icon(ImageVector.vectorResource(AppIcons.Add), null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Import stickers")
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            runCatching { pickFolder.launch(null) }
+                        },
+                        Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(ImageVector.vectorResource(AppIcons.Folder), null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Import a whole folder")
+                    }
+                    // WhatsApp's own stickers, read straight off the storage where
+                    // the picker can't be asked: the folder either is there or it
+                    // isn't. When it isn't — a layout this phone doesn't keep, or
+                    // stickers that live in WhatsApp's own pocket (favourites
+                    // stay there, and no app can read them) — the folder picker
+                    // is opened for the sticker folder to be pointed at by hand.
+                    FilledTonalButton(
+                        onClick = {
+                            scope.launch {
+                                val dir = Stickers.whatsappFolder()
+                                if (dir == null) {
+                                    com.opentune.data.Pills.info("No WhatsApp sticker folder — point me to it", context)
+                                    runCatching { pickFolder.launch(null) }
+                                }
+                                else importDone(Stickers.importFolder(context, dir.absolutePath))
+                            }
+                        },
+                        Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(ImageVector.vectorResource(AppIcons.Chat), null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("WhatsApp stickers")
+                    }
+                    HorizontalDivider()
+                    Text("A folder by its path, when the picker won't pick folders:", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        BasicTextField(
+                            folderPath, { folderPath = it }, singleLine = true,
+                            textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            modifier = Modifier.weight(1f).height(ISLAND_ROW)
+                                .background(MaterialTheme.colorScheme.surfaceContainerHighest, CircleShape),
+                            decorationBox = { field ->
+                                Box(Modifier.padding(horizontal = 18.dp), contentAlignment = Alignment.CenterStart) {
+                                    if (folderPath.isEmpty()) Text("/storage/emulated/0/…", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    field()
+                                }
+                            },
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        FilledIconButton(
+                            onClick = {
+                                val p = folderPath
+                                folderPath = ""
+                                scope.launch { importDone(Stickers.importFolder(context, p)) }
+                            },
+                            enabled = folderPath.isNotBlank(),
+                            modifier = Modifier.size(ISLAND_ROW),
+                        ) { Icon(ImageVector.vectorResource(AppIcons.Folder), "Add the folder") }
+                    }
                 } else {
-                    pack.chunked(4).forEach { row ->
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            row.forEach { s ->
-                                androidx.compose.runtime.key(s.id) {
-                                    StickerFromFile(s, Modifier.weight(1f)) { send(it) }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        BasicTextField(
+                            query, { query = it }, singleLine = true,
+                            textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(onSearch = { findGifs() }),
+                            modifier = Modifier.weight(1f).height(ISLAND_ROW)
+                                .background(MaterialTheme.colorScheme.surfaceContainerHighest, CircleShape),
+                            decorationBox = { field ->
+                                Box(Modifier.padding(horizontal = 18.dp), contentAlignment = Alignment.CenterStart) {
+                                    if (query.isEmpty()) Text("cats, dancing, hello…", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    field()
+                                }
+                            },
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        FilledIconButton(
+                            onClick = { findGifs() },
+                            enabled = query.isNotBlank() && !searching,
+                            modifier = Modifier.size(ISLAND_ROW),
+                        ) {
+                            if (searching) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                            else Icon(ImageVector.vectorResource(AppIcons.Search), "Search GIFs")
+                        }
+                    }
+                    if (searching) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(10.dp))
+                            Text("Searching…", style = MaterialTheme.typography.bodyMedium)
+                        }
+                    } else if (results.isEmpty()) {
+                        Text(
+                            "Search Tenor's GIFs from here: no link, no account, nothing to sign up for.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        // The grid's own scroll, watched: near its end the next
+                        // page of the search is brought without being asked —
+                        // the search goes on for as long as it has more.
+                        val gifs = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
+                        val nearEnd by androidx.compose.runtime.derivedStateOf {
+                            gifs.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 >= results.size - 6
+                        }
+                        androidx.compose.runtime.LaunchedEffect(nearEnd, gifMore, searching) {
+                            if (nearEnd && gifMore && !searching) moreGifs()
+                        }
+                        LazyVerticalGrid(
+                            GridCells.Fixed(3),
+                            Modifier.fillMaxWidth().heightIn(max = 360.dp),
+                            state = gifs,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            items(results, key = { it }) { url ->
+                                GifImage(
+                                    url,
+                                    Modifier.aspectRatio(1f)
+                                        .background(MaterialTheme.colorScheme.surfaceContainerHighest, AppShapes.small),
+                                ) { onDismiss(); Together.say("", gif = url) }
+                            }
+                            if (gifMore && results.isNotEmpty()) {
+                                item(span = { androidx.compose.foundation.lazy.grid.GridItemSpan(3) }) {
+                                    Box(Modifier.fillMaxWidth().padding(10.dp), contentAlignment = Alignment.Center) {
+                                        if (searching) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                                        else Text("Bring more", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                                    }
+                                }
+                            } else {
+                                item(span = { androidx.compose.foundation.lazy.grid.GridItemSpan(3) }) {
+                                    Box(Modifier.fillMaxWidth().padding(10.dp), contentAlignment = Alignment.Center) {
+                                        Text("No more GIFs for this search", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                Button(onClick = {
-                    pick.launch(arrayOf("image/*"))
-                }, Modifier.fillMaxWidth()) {
-                    Icon(ImageVector.vectorResource(AppIcons.Add), null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Import stickers")
-                }
-                FilledTonalButton(
-                    onClick = {
-                        runCatching { pickFolder.launch(null) }
-                    },
-                    Modifier.fillMaxWidth(),
-                ) {
-                    Icon(ImageVector.vectorResource(AppIcons.Folder), null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Import a whole folder")
-                }
-                HorizontalDivider()
-                Text("A GIF by its address, from the browser's share link:", style = MaterialTheme.typography.bodyMedium)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    BasicTextField(
-                        gifUrl, { gifUrl = it }, singleLine = true,
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
-                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                        modifier = Modifier.weight(1f).height(ISLAND_ROW)
-                            .background(MaterialTheme.colorScheme.surfaceContainerHighest, CircleShape),
-                        decorationBox = { field ->
-                            Box(Modifier.padding(horizontal = 18.dp), contentAlignment = Alignment.CenterStart) {
-                                if (gifUrl.isEmpty()) Text("https://…gif", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                field()
-                            }
-                        },
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    FilledIconButton(
-                        onClick = {
-                            val u = gifUrl.trim()
-                            gifUrl = ""
-                            if (u.startsWith("http://") || u.startsWith("https://")) {
-                                // What's shared is often the page around the GIF, not the GIF;
-                                // what's sent is the GIF itself (see GifLinks), so no one else
-                                // has to make sense of a page address either.
-                                scope.launch {
-                                    resolving = true
-                                    val direct = GifLinks.resolve(u)
-                                    resolving = false
-                                    if (direct == null) com.opentune.data.Pills.info("Couldn't find a GIF in that link", context)
-                                    else { onDismiss(); Together.say("", gif = direct) }
+                    HorizontalDivider()
+                    Text("Or paste any GIF's address, as shared by the browser:", style = MaterialTheme.typography.bodyMedium)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        BasicTextField(
+                            gifUrl, { gifUrl = it }, singleLine = true,
+                            textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            modifier = Modifier.weight(1f).height(ISLAND_ROW)
+                                .background(MaterialTheme.colorScheme.surfaceContainerHighest, CircleShape),
+                            decorationBox = { field ->
+                                Box(Modifier.padding(horizontal = 18.dp), contentAlignment = Alignment.CenterStart) {
+                                    if (gifUrl.isEmpty()) Text("https://…gif", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    field()
                                 }
-                            }
-                        },
-                        enabled = gifUrl.isNotBlank() && !resolving,
-                        modifier = Modifier.size(ISLAND_ROW),
-                    ) {
-                        if (resolving) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                        else Icon(ImageVector.vectorResource(AppIcons.Send), "Send the GIF")
+                            },
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        FilledIconButton(
+                            onClick = {
+                                val u = gifUrl.trim()
+                                gifUrl = ""
+                                if (u.startsWith("http://") || u.startsWith("https://")) {
+                                    // What's shared is often the page around the GIF, not the GIF;
+                                    // what's sent is the GIF itself (see GifLinks), so no one else
+                                    // has to make sense of a page address either.
+                                    scope.launch {
+                                        resolving = true
+                                        val direct = GifLinks.resolve(u)
+                                        resolving = false
+                                        if (direct == null) com.opentune.data.Pills.info("Couldn't find a GIF in that link", context)
+                                        else { onDismiss(); Together.say("", gif = direct) }
+                                    }
+                                }
+                            },
+                            enabled = gifUrl.isNotBlank() && !resolving,
+                            modifier = Modifier.size(ISLAND_ROW),
+                        ) {
+                            if (resolving) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                            else Icon(ImageVector.vectorResource(AppIcons.Send), "Send the GIF")
+                        }
                     }
                 }
             }
@@ -1565,17 +2588,33 @@ private fun StickerSheet(onDismiss: () -> Unit) {
     )
 }
 
-/** One sticker of the pack, read from its file and sent when tapped. */
+/**
+ * A sticker in the pack's grid, as the pack sees it: itself, drawn moving
+ * (see [StickerArt]). The grid is lazy, so only the stickers on screen are
+ * ever read and decoded — a whole pack scrolls as light as a few.
+ */
 @Composable
 private fun StickerFromFile(sticker: Stickers.Sticker, modifier: Modifier = Modifier, onSend: (ByteArray) -> Unit) {
-    val bytes by androidx.compose.runtime.produceState<ByteArray?>(null, sticker.id) { value = Stickers.bytes(sticker.id) }
+    val bytes by androidx.compose.runtime.produceState<ByteArray?>(null, sticker.id) {
+        value = Stickers.bytes(sticker.id)
+    }
+    val context = LocalContext.current
     Box(
         modifier.aspectRatio(1f).clip(AppShapes.small).background(MaterialTheme.colorScheme.surfaceContainerHigh)
-            .clickable(onClickLabel = "Send sticker") { bytes?.let(onSend) },
+            .clickable(onClickLabel = "Send sticker") {
+                // A sticker that won't read — gone, or heavier than the pack
+                // carries — is said so, not passed over in silence.
+                if (bytes != null) onSend(bytes!!)
+                else com.opentune.data.Pills.info("Couldn't read that one — it may have been cleaned away", context)
+            },
         contentAlignment = Alignment.Center,
     ) {
         val b = bytes
         if (b != null) StickerArt(b, Modifier.fillMaxSize().padding(4.dp))
+        else Icon(
+            ImageVector.vectorResource(AppIcons.Image), null, Modifier.size(18.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+        )
     }
 }
 
@@ -1606,7 +2645,12 @@ private fun StickerArt(bytes: ByteArray, modifier: Modifier = Modifier, onClick:
         if (d != null) {
             androidx.compose.ui.viewinterop.AndroidView(
                 factory = { ctx -> android.widget.ImageView(ctx) },
-                update = { it.setImageDrawable(d) },
+                update = {
+                    it.setImageDrawable(d)
+                    // A moving picture doesn't start itself: AnimatedImageDrawable
+                    // waits to be told, and nobody else here tells it.
+                    if (d is android.graphics.drawable.AnimatedImageDrawable) d.start()
+                },
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -1625,7 +2669,10 @@ private fun GifImage(url: String, modifier: Modifier = Modifier, onClick: (() ->
     var attempt by remember(url) { mutableStateOf(0) }
     var failed by remember(url) { mutableStateOf(false) }
     val bytes by androidx.compose.runtime.produceState<ByteArray?>(null, url, attempt) {
-        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { fetchGif(url) }
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { fetchGif(url) } ?: run {
+            com.opentune.data.together.JamLog.event("gif", "couldn't fetch ${url.take(80)}")
+            null
+        }
     }
     // A GIF that's been loading for a while without landing says so and offers itself again,
     // rather than spinning forever (see the comment above).
@@ -1695,8 +2742,8 @@ private fun StickerEnlarged(bytes: ByteArray, onDismiss: () -> Unit) {
 
 /** The room's switches, in one card: the host's for the room, a guest's for themselves. */
 @Composable
-private fun RoomSettings(r: Together.Room) {
-    Column(Modifier.padding(vertical = GAP).roomCard()) {
+private fun RoomSettings(r: Together.Room, modifier: Modifier = Modifier) {
+    Column(modifier.then(Modifier.padding(vertical = GAP)).roomCard()) {
         if (r.hosting) {
             ToggleRow(
                 "Everyone can control playback", r.open, { Together.setOpen(it) },
@@ -1721,6 +2768,110 @@ private fun RoomSettings(r: Together.Room) {
                 icon = ImageVector.vectorResource(AppIcons.PlaylistPlay),
             )
         }
+    }
+}
+
+/**
+ * The house's own upload server, as a card for the app's settings (see
+ * [GifLinks.ownHost] and SERVIDOR-DEBIAN.md): its address, saved — every
+ * sticker and GIF then travels by the house's own wire first, before the
+ * public hosts. Empty takes it back to the public ones.
+ */
+@Composable
+fun FileHostCard() {
+    val context = LocalContext.current
+    var url by remember { mutableStateOf(GifLinks.ownHost ?: "") }
+    Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp).roomCard().padding(16.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(ImageVector.vectorResource(AppIcons.Dns), null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.width(8.dp))
+            Text("A server of your own", style = MaterialTheme.typography.bodyLarge)
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "Stickers and GIFs go to a public host. With your own server (see SERVIDOR-DEBIAN.md in the project), they travel by your wire first — leave empty to use the public ones.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(10.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            BasicTextField(
+                url, { url = it }, singleLine = true,
+                textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                modifier = Modifier.weight(1f).height(ISLAND_ROW)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHighest, CircleShape),
+                decorationBox = { field ->
+                    Box(Modifier.padding(horizontal = 18.dp), contentAlignment = Alignment.CenterStart) { field() }
+                },
+            )
+            Spacer(Modifier.width(8.dp))
+            Button(
+                onClick = { GifLinks.setOwnHost(context, url.ifBlank { null }); url = GifLinks.ownHost ?: "" },
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+            ) { Text("Save") }
+        }
+    }
+}
+
+/**
+ * The room's own black box, as a card for the app's settings (see [JamLog]):
+ * everything that happened inside the jam, said as it happened. Its weight
+ * says there's something in it; a file is how it travels — the clipboard
+ * cuts long things short. Only there once something has been said.
+ */
+@Composable
+fun JamLogCard() {
+    var weight by remember { mutableStateOf(JamLog.weight()) }
+    if (weight <= 0L) return
+    val context = LocalContext.current
+    Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp).roomCard().padding(16.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(ImageVector.vectorResource(AppIcons.Article), null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.width(8.dp))
+            Text("What happened in the jam", style = MaterialTheme.typography.bodyLarge)
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            com.opentune.i18n.Tr.f("{0} KB of what the jam did", (weight / 1024).coerceAtLeast(1)),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = { exportJamLog(context) },
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+            ) {
+                Icon(ImageVector.vectorResource(AppIcons.Download), null, Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Export")
+            }
+            OutlinedButton(
+                onClick = { JamLog.clear(); weight = JamLog.weight() },
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+            ) {
+                Icon(ImageVector.vectorResource(AppIcons.Delete), null, Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Empty")
+            }
+        }
+    }
+}
+
+/** Hands the jam's log over as a file — whatever will take files will carry it whole. */
+private fun exportJamLog(context: android.content.Context) {
+    runCatching {
+        val dir = java.io.File(context.cacheDir, "shared").apply { mkdirs() }
+        val out = java.io.File(dir, "mytune-jam-log.txt")
+        out.writeText(JamLog.text())
+        val uri = androidx.core.content.FileProvider.getUriForFile(context, context.packageName + ".share", out)
+        val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(android.content.Intent.EXTRA_STREAM, uri)
+            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(android.content.Intent.createChooser(send, null))
     }
 }
 
@@ -1852,8 +3003,9 @@ private const val NOTE_HOLD_MS = 300L
 private val AVATARS = listOf(0xFFFF8A65, 0xFF4FC3F7, 0xFF9CCC65, 0xFFFFD54F, 0xFFBA68C8, 0xFF4DB6AC, 0xFFF06292, 0xFF7986CB)
 private fun avatarColor(name: String) = Color(AVATARS[Math.floorMod(name.hashCode(), AVATARS.size)])
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ChatBubble(line: Together.ChatLine) {
+private fun ChatBubble(line: Together.ChatLine, r: Together.Room, onReply: ((Together.ChatLine) -> Unit)? = null) {
     if (line.system) {
         Text(
             line.text,
@@ -1865,14 +3017,60 @@ private fun ChatBubble(line: Together.ChatLine) {
         return
     }
     val time = remember(line.at) { java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(line.at)) }
+    // Held down, a bubble opens its own little menu — the emoji a line can
+    // wear, answering it, copying it — the way a message app does it, so
+    // copying never leans on fragile text selection again.
+    val context = LocalContext.current
+    val haptics = com.opentune.ui.components.rememberHaptics()
+    var menu by remember { mutableStateOf(false) }
+    // Dragging a bubble sideways says what it answers: theirs drag toward
+    // the middle from the left, this phone's from the right. The bubble
+    // follows the finger a little way and springs back; past half of that
+    // little way, it becomes the reply.
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val dragX = remember { Animatable(0f) }
+    val reach = with(androidx.compose.ui.platform.LocalDensity.current) { 56.dp.toPx() }
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp),
         horizontalArrangement = if (line.mine) Arrangement.End else Arrangement.Start,
         verticalAlignment = Alignment.Bottom,
     ) {
         if (!line.mine) { Avatar(line.name, 28.dp); Spacer(Modifier.width(8.dp)) }
+        // The reply the drag would name, shown behind the bubble as it moves.
+        val hint = (kotlin.math.abs(dragX.value) / reach).coerceIn(0f, 1f)
+        if (onReply != null && hint > 0.01f) {
+            Icon(
+                ImageVector.vectorResource(AppIcons.KeyboardArrowLeft), null,
+                Modifier.padding(end = 6.dp).graphicsLayer {
+                    alpha = hint
+                    translationX = if (line.mine) 0f else -reach * 0.1f
+                },
+                tint = MaterialTheme.colorScheme.primary,
+            )
+        }
         Column(
-            Modifier.widthIn(max = 290.dp)
+            Modifier
+                .widthIn(max = 290.dp)
+                .graphicsLayer { translationX = dragX.value }
+                .pointerInput(line.id) {
+                    if (onReply != null) detectHorizontalDragGestures(
+                        onHorizontalDrag = { change, amount ->
+                            change.consume()
+                            val bound = if (line.mine) -reach else reach
+                            scope.launch { dragX.snapTo((dragX.value + amount).coerceIn(if (line.mine) bound else 0f, if (line.mine) 0f else bound)) }
+                        },
+                        onDragEnd = {
+                            scope.launch {
+                                if (kotlin.math.abs(dragX.value) > reach * 0.5f) onReply?.invoke(line)
+                                dragX.animateTo(0f, spring(dampingRatio = 0.7f, stiffness = 600f))
+                            }
+                        },
+                    )
+                }
+                .combinedClickable(
+                    onClick = {},
+                    onLongClick = { haptics.tick(); menu = true },
+                )
                 .background(
                     if (line.mine) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
                     AppShapes.large,
@@ -1880,6 +3078,25 @@ private fun ChatBubble(line: Together.ChatLine) {
                 .padding(horizontal = 14.dp, vertical = 9.dp),
         ) {
             if (!line.mine) Text(line.name, style = MaterialTheme.typography.labelMedium, color = avatarColor(line.name))
+            // What this line answers: its author and a breath of it, before
+            // whatever this line is itself.
+            line.reply?.let { quoted ->
+                Row(
+                    Modifier.fillMaxWidth().clip(AppShapes.small)
+                        .background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = if (line.mine) 0.5f else 1f), AppShapes.small)
+                        .padding(start = 8.dp, end = 8.dp, top = 5.dp, bottom = 5.dp),
+                ) {
+                    Box(Modifier.width(3.dp).height(30.dp).clip(CircleShape).background(avatarColor(quoted.name)))
+                    Spacer(Modifier.width(8.dp))
+                    Column {
+                        Text(quoted.name, style = MaterialTheme.typography.labelMedium, color = avatarColor(quoted.name), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            quoted.text, style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
             var enlarged by remember { mutableStateOf<ByteArray?>(null) }
             enlarged?.let { bytes -> StickerEnlarged(bytes) { enlarged = null } }
             val clip = line.voice
@@ -1891,14 +3108,145 @@ private fun ChatBubble(line: Together.ChatLine) {
                 gif != null -> GifImage(gif, Modifier.size(150.dp))
                 else -> if (line.text.isNotEmpty()) Text(line.text, style = MaterialTheme.typography.bodyLarge)
             }
-            Text(
-                time,
-                Modifier.align(Alignment.End),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
-            )
+            // The emoji this line wears, as they arrived: one chip per kind,
+            // its own tap taking this phone's off or putting it on.
+            r.reactions[line.id]?.takeIf { it.isNotEmpty() }?.let { worn ->
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(top = 4.dp)) {
+                    worn.forEach { reaction ->
+                        val people = reaction.by.split(", ")
+                        Row(
+                            Modifier
+                                .clip(CircleShape)
+                                .background(
+                                    if (reaction.mine) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                                    else MaterialTheme.colorScheme.surfaceContainerHighest,
+                                    CircleShape,
+                                )
+                                .combinedClickable(
+                                    onClick = { Together.react(line.id, reaction.emoji) },
+                                    onLongClick = { com.opentune.data.Pills.info(people.joinToString(", "), context) },
+                                )
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(reaction.emoji, style = MaterialTheme.typography.labelMedium)
+                            if (people.size > 1) {
+                                Spacer(Modifier.width(3.dp))
+                                Text("${people.size}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
+            }
+            // The time, and — on this phone's own lines — where each one is:
+            // a clock while no relay has taken it, a check once one has, two
+            // once a phone holds it, and two in the accent once it's been
+            // read. Not one tick more is shown than is true.
+            Row(Modifier.align(Alignment.End), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    time,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                )
+                if (line.mine && line.id.isNotEmpty()) {
+                    when {
+                        line.id in r.sendingIds -> {
+                            Spacer(Modifier.width(4.dp))
+                            Icon(ImageVector.vectorResource(AppIcons.Schedule), "Sending", Modifier.size(13.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f))
+                        }
+                        line.id in r.seenIds -> Tick("✓✓", MaterialTheme.colorScheme.primary)
+                        line.id in r.ackedIds -> Tick("✓✓", MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f))
+                        else -> Tick("✓", MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f))
+                    }
+                }
+            }
         }
     }
+    if (menu) {
+        BubbleMenu(
+            line, r,
+            onDismiss = { menu = false },
+            onReact = { emoji -> Together.react(line.id, emoji); menu = false },
+            onReply = { onReply?.invoke(line); menu = false },
+            onCopy = {
+                val text = line.text.ifBlank { line.preview() }
+                val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("chat", text))
+                com.opentune.data.Pills.info(com.opentune.i18n.Tr.t("Copied"), context)
+                menu = false
+            },
+        )
+    }
+}
+
+/** The emoji a long-pressed line can be given, the ones chats keep handy. */
+private val REACTIONS = listOf("❤️", "😂", "😮", "😢", "🙏", "👍")
+
+/**
+ * A chat bubble held down: the emoji the line can wear (this phone's own
+ * already on it, bright), and answering or copying it — WhatsApp's own
+ * menu, in this app's glass. Tapping away from it closes it.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun BubbleMenu(
+    line: Together.ChatLine,
+    r: Together.Room,
+    onDismiss: () -> Unit,
+    onReact: (String) -> Unit,
+    onReply: () -> Unit,
+    onCopy: () -> Unit,
+) {
+    val mine = r.reactions[line.id].orEmpty().filter { it.mine }
+    androidx.compose.ui.window.Popup(
+        onDismissRequest = onDismiss,
+        properties = androidx.compose.ui.window.PopupProperties(focusable = true),
+        alignment = Alignment.Center,
+    ) {
+        Column(
+            Modifier
+                .clip(AppShapes.large)
+                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                .border(1.dp, MaterialTheme.colorScheme.surfaceContainerHighest, AppShapes.large)
+                .padding(horizontal = 4.dp, vertical = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Row {
+                REACTIONS.forEach { emoji ->
+                    Box(
+                        Modifier
+                            .padding(horizontal = 2.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (mine.any { it.emoji == emoji }) MaterialTheme.colorScheme.primary.copy(alpha = 0.18f) else androidx.compose.ui.graphics.Color.Transparent,
+                                CircleShape,
+                            )
+                            .combinedClickable(onClick = { onReact(emoji) }, onLongClick = {})
+                            .padding(8.dp),
+                    ) { Text(emoji, style = MaterialTheme.typography.titleMedium) }
+                }
+            }
+            Row(Modifier.padding(top = 2.dp)) {
+                androidx.compose.material3.TextButton(onClick = onReply, enabled = line.id.isNotEmpty()) {
+                    Icon(ImageVector.vectorResource(AppIcons.KeyboardArrowLeft), null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(com.opentune.i18n.Tr.t("Reply"))
+                }
+                androidx.compose.material3.TextButton(onClick = onCopy) {
+                    Icon(ImageVector.vectorResource(AppIcons.ContentCopy), null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(com.opentune.i18n.Tr.t("Copy"))
+                }
+            }
+        }
+    }
+}
+
+/** A tick as a message wears it (see [ChatBubble]). */
+@Composable
+private fun Tick(marks: String, color: Color) {
+    Spacer(Modifier.width(4.dp))
+    Text(marks, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = color)
 }
 
 /** A voice note or a piece of talk: play or stop, and how long it is. */

@@ -82,6 +82,10 @@ sealed interface Msg {
     /** A guest asking the host to do something: play, pause, seek, next, previous or add. */
     @Serializable @SerialName("ask") data class Ask(val action: String, val pos: Long = 0, val track: Track? = null, /** For "move": where in the queue it goes. */ val to: Int = 0) : Msg
 
+    /** Whose message a reply answers, and enough of it to show without the history: see [Chat.reply]. */
+    @Serializable
+    data class Reply(val id: String, val name: String, val text: String)
+
     @Serializable @SerialName("chat")
     data class Chat(
         val text: String,
@@ -89,10 +93,35 @@ sealed interface Msg {
         val sticker: String? = null,
         /** A GIF by its URL, not carried by the message. */
         val gif: String? = null,
+        /** This line's own name, so its sender can be told when it's been read (see [Read]). */
+        val id: String = "",
+        /** The message this one answers, when it was dragged out of (see [Reply]); null for a plain line. */
+        val reply: Reply? = null,
     ) : Msg
 
     /** Someone is writing, or has stopped; not kept, only shown. */
     @Serializable @SerialName("typing") data class Typing(val on: Boolean) : Msg
+
+    /**
+     * The chat lines this phone HOLDS, named as they were sent (see [Chat.id]):
+     * their senders tick them as arrived, the way a message app does. Only
+     * ids of OTHERS' lines travel in it, and they travel batched.
+     */
+    @Serializable @SerialName("ack") data class Ack(val ids: List<String>) : Msg
+
+    /**
+     * An emoji set on a chat line by whoever sent this: [id] names the line,
+     * [emoji] is it — empty takes the sender's own reaction back off. Not
+     * kept as a chat line; it shows on the line it belongs to.
+     */
+    @Serializable @SerialName("react") data class React(val id: String, val emoji: String) : Msg
+
+    /**
+     * The chat lines this phone has on screen, named as they were sent (see
+     * [Chat.id]): their senders tick them as seen, the way a message app
+     * does. Only ids of OTHERS' lines travel in it.
+     */
+    @Serializable @SerialName("read") data class Read(val ids: List<String>) : Msg
 
     // ---- The lobby: sealed with the room code, so anyone with the code can knock. ----
 

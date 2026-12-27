@@ -44,6 +44,10 @@ object Together {
         "wss://relay.nostr.net",
         "wss://nostr-pub.wellorder.net",
         "wss://offchain.pub",
+        // Two more shoulders for the traffic, so a moment of rate-limiting on
+        // some doesn't leave a message with nowhere to go.
+        "wss://relay.nostr.band",
+        "wss://nostr.oxtr.dev",
     )
 
     enum class Phase { Connecting, FindingHost, Waiting, Live, LostHost, Ended }
@@ -55,16 +59,31 @@ object Together {
         val system: Boolean = false,
         val at: Long = System.currentTimeMillis(),
         val fromId: String? = null,
+        /** This line's own name, carried by the message (see [Room.seenIds]). */
+        val id: String = "",
         /** A voice note or a piece of talk, instead of text. */
         val voice: VoiceClip? = null,
         /** A sticker as sent: base64 of a small image, from this phone's pack (see [Stickers]). */
         val sticker: String? = null,
         /** A GIF by its URL, carried by the message only as the link. */
         val gif: String? = null,
-    )
+        /** The line this one answers, dragged out of on this phone or another (see [Msg.Reply]). */
+        val reply: Msg.Reply? = null,
+    ) {
+        /** The line as a reply names it: its kind for a picture or a clip, its own words for words. */
+        fun preview(): String = when {
+            voice != null -> com.opentune.i18n.Tr.t("voice note")
+            sticker != null -> com.opentune.i18n.Tr.t("sticker")
+            gif != null -> com.opentune.i18n.Tr.t("GIF")
+            else -> text
+        }
+    }
 
     /** A voice clip as it arrives: AAC frames with the codec's setup, see [VoiceFrames]. */
     class VoiceClip(val id: String, val cfg: ByteArray?, val frames: List<ByteArray>, val ms: Long, val complete: Boolean, val live: Boolean)
+
+    /** An emoji a chat line wears: which, who set it, and whether this phone did (see [Msg.React]). */
+    data class Reaction(val emoji: String, val by: String, val mine: Boolean)
 
     data class Room(
         val code: RoomCode,
@@ -87,14 +106,32 @@ object Together {
         val endedReason: String? = null,
         /** This phone's id in [members]. */
         val myId: String? = null,
+        /** Of this phone's own chat lines, the ones someone has had on screen (see [Msg.Read]). */
+        val seenIds: Set<String> = emptySet(),
+        /** Of this phone's own chat lines, the ones another phone has said it HOLDS (see [Msg.Ack]): two ticks. */
+        val ackedIds: Set<String> = emptySet(),
+        /** Of this phone's own chat lines, the ones not yet handed to any relay: still a clock (see [RoomSession.say]). */
+        val sendingIds: Set<String> = emptySet(),
+        /** Of OTHERS' chat lines, the ones this phone has told the room it read (see [RoomSession.readChat]): the rest are unread. */
+        val readMine: Set<String> = emptySet(),
         /** For the host: people who knocked, waiting to be let in or turned away. */
         val requests: List<Member> = emptyList(),
         /** For the host: knocking needs approval; off lets anyone with the code straight in. */
         val askToJoin: Boolean = true,
         /** Member ids of the people talking right now (others; this phone's own talk is [Together.speaking]). */
         val talking: List<String> = emptyList(),
+        /** Playback as the room last heard it: paused ([playing] false) or rolling, at [posMs] when the local clock said [posAt]. */
+        val playing: Boolean = false,
+        val posMs: Long = 0,
+        val posAt: Long = 0,
+        /** The emoji each chat line wears, by line id: what arrived, from whom (see [Msg.React]). */
+        val reactions: Map<String, List<Reaction>> = emptyMap(),
     ) {
         val following get() = !hosting && phase == Phase.Live
+
+        /** How far into [track] the room is right now, by the clocks and whether it rolls. */
+        fun nowMs(now: Long = System.currentTimeMillis()): Long =
+            if (playing) posMs + (now - posAt).coerceAtLeast(0) else posMs
     }
 
     /** A playback control pressed on a guest's phone. */
@@ -123,6 +160,9 @@ object Together {
     fun init(context: Context) {
         appContext = context.applicationContext
         prefs = context.getSharedPreferences("together", Context.MODE_PRIVATE)
+        // The house's own upload server, if the settings gave one (see
+        // [GifLinks.ownHost] and SERVIDOR-DEBIAN.md).
+        GifLinks.loadOwnHost(context)
         _picksPlayNow.value = prefs?.getBoolean("picks_play_now", false) ?: false
         _talkMuted.value = prefs?.getBoolean("talk_muted", false) ?: false
         _talkVolume.value = prefs?.getFloat("talk_volume", 1f) ?: 1f
@@ -180,12 +220,15 @@ object Together {
     }
 
     private val _talkVolume = MutableStateFlow(1f)
-    /** How loud the room's voices are played: 1 is the system's call volume, 2 twice it, 0 nothing at all. */
+    /** How loud the room's voices are played: 1 is the system's call volume, 3 three times it, 0 nothing at all. */
     val talkVolume: StateFlow<Float> = _talkVolume.asStateFlow()
 
     fun setTalkVolume(volume: Float) {
-        _talkVolume.value = volume.coerceIn(0f, 2f)
+        _talkVolume.value = volume.coerceIn(0f, 3f)
         prefs?.edit { putFloat("talk_volume", _talkVolume.value) }
+        // Turning it up asks for the phone's own call volume too, in case it's
+        // the quiet one (see [ensureCallVolume]).
+        if (volume > 0.95f) ensureCallVolume()
     }
 
     private val _micGain = MutableStateFlow(1.5f)
@@ -273,10 +316,34 @@ object Together {
         if (!r.start()) { notice("Couldn't use the microphone"); return false }
         recorder = r
         _inCall.value = true
+        // The room's voices ride the phone's call stream; a phone that keeps it
+        // low makes everyone a whisper (see [ensureCallVolume]).
+        ensureCallVolume()
         // With the screen off the system only lets a microphone service keep
         // listening: started now, from the screen the call was joined on.
         appContext?.let(TogetherCallService::start)
         return true
+    }
+
+    /**
+     * The phone's call volume, raised to be heard. The room's voices play on
+     * the call stream (so they don't fight the music's volume), and many
+     * phones keep that stream near-quiet — some don't even show its slider
+     * outside a real phone call. On joining a call, anything below 70% is
+     * lifted there, once, and said so; the room's own voice volume
+     * ([talkVolume]) still fine-tunes it past that.
+     */
+    fun ensureCallVolume() {
+        val context = appContext ?: return
+        val am = context.getSystemService(android.media.AudioManager::class.java) ?: return
+        val stream = android.media.AudioManager.STREAM_VOICE_CALL
+        val max = am.getStreamMaxVolume(stream).coerceAtLeast(1)
+        val now = am.getStreamVolume(stream)
+        val floor = (max * 0.7f).toInt().coerceIn(1, max)
+        if (now < floor) {
+            runCatching { am.setStreamVolume(stream, floor, 0) }
+            com.opentune.data.Pills.info(com.opentune.i18n.Tr.f("Call volume raised to {0}%", floor * 100 / max), context)
+        }
     }
 
     fun setCallMuted(on: Boolean) {
@@ -390,8 +457,39 @@ object Together {
 
     fun setOpen(open: Boolean) = session?.setOpen(open)
 
-    /** Says [text] to the room, or a [sticker] (as sent, see [Stickers.bytes]) or a GIF by [gif] URL. */
-    fun say(text: String, sticker: String? = null, gif: String? = null) = session?.say(text, sticker, gif)
+    /** Says [text] to the room, or a [sticker] (as sent, see [Stickers.bytes]) or a GIF by [gif] URL; [reply] answers another line (see [Msg.Reply]). */
+    fun say(text: String, sticker: String? = null, gif: String? = null, reply: Msg.Reply? = null) = session?.say(text, sticker, gif, reply)
+
+    /** A chat line as a reply to carry with a message (see [Msg.Reply]): whose it was, and enough of it to show. */
+    fun replyTo(line: ChatLine): Msg.Reply? =
+        if (line.system || line.id.isEmpty()) null else Msg.Reply(line.id, line.name, line.preview())
+
+    /** Sets [emoji] on chat line [id] — the same one again takes this phone's off (see [Msg.React]). */
+    fun react(id: String, emoji: String) = session?.react(id, emoji)
+
+    /**
+     * Whether a chat is on screen right now — the room's own page, or the
+     * queue panel's chat — so a message arriving is news worth saying out
+     * loud only when it ISN'T being seen already (see AppRoot's pill). Two
+     * flags, one per place a chat lives, so one closing never hides the
+     * other still open behind it.
+     */
+    private val _chatOnScreen = MutableStateFlow(false)
+    val chatOnScreen: StateFlow<Boolean> = _chatOnScreen.asStateFlow()
+
+    /** The room's own page shows its chat: [on] while it's on screen. */
+    fun pageChat(on: Boolean) { _chatOnScreen.value = on || panelChatOn }
+
+    /** The queue panel's chat tab: [on] while it's open. */
+    fun panelChat(on: Boolean) { panelChatOn = on; _chatOnScreen.value = on || pageChatOn }
+
+    @Volatile private var pageChatOn = false
+    @Volatile private var panelChatOn = false
+
+    /** The room's chat is on screen: its senders are told their lines were
+     * read, the way a message app ticks them (see [Msg.Read]). Called by the
+     * room's page when it opens and whenever lines arrive on it. */
+    fun readChatNow() = session?.readChat()
 
     /** Moves the room's queue entry at [from] to [to], as the queue is shown. */
     fun moveSong(from: Int, to: Int) = session?.queueMove(from, to)

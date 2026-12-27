@@ -90,7 +90,8 @@ private const val PAUSED_HEARTBEAT_MS = 8_000L
 /** A typing sign not refreshed in this long has stopped. */
 private const val TYPING_QUIET_MS = 5_000L
 /** How much of the room's queue is sent and shown. */
-private const val ROOM_QUEUE_SHOWN = 15
+/** How much of the player's queue a room carries: big enough to fill an evening, small enough to carry every two seconds only when it changed. */
+private const val ROOM_QUEUE_SHOWN = 100
 /** A not-yet-queued mark stays believed for this long before it's let go (see [RoomSession.sendState]). */
 private const val ADDED_GRACE_MS = 15_000L
 private const val MAX_CHAT = 100
@@ -192,8 +193,27 @@ internal class RoomSession(
         chatLog?.load(MAX_CHAT)?.takeIf { it.isNotEmpty() }?.let { saved ->
             update { r -> if (r.chat.isEmpty()) r.copy(chat = saved) else r }
         }
+        // What had already been read of it, so the ticks survive a restart.
+        chatLog?.loadSeen()?.let { seen -> update { r -> if (r.seenIds.isEmpty()) r.copy(seenIds = seen) else r } }
         pool.start()
         jobs += main.launch { pool.connected.collect { n -> update { it.copy(relays = n, phase = if (it.phase == Phase.Connecting && n > 0) (if (hosting) Phase.Live else Phase.FindingHost) else it.phase) } } }
+        // A dropped relay drops what it was carrying (see [readChat]): when
+        // one takes us back, everything on the chat's screen is said again,
+        // so the ticks a lost read owed still land.
+        jobs += main.launch {
+            var was = 0
+            pool.connected.collect { n ->
+                if (n > 0 && was == 0) {
+                    JamLog.event("relay", "connected to $n relays again")
+                    readChat(force = true)
+                    // Held (see [holdFor]) is worth saying again too: a lost
+                    // ack leaves its line a tick short of "arrived".
+                    val heldAgain = state.value?.chat?.takeLast(30)?.filter { !it.mine && !it.system && it.id.isNotEmpty() }?.map { it.id } ?: emptyList()
+                    if (heldAgain.isNotEmpty()) send(Msg.Ack(heldAgain))
+                }
+                was = n
+            }
+        }
         // Opening a message is AES and JSON (and, the first time, the room
         // key's derivation): done off the main thread, handled on it in order.
         jobs += main.launch {
@@ -221,10 +241,25 @@ internal class RoomSession(
                 // A guest not yet let in has no room key, and nothing to say in the room.
                 val content = if (Msg.inLobby(m)) code.seal(text) else roomKey?.seal(text) ?: continue
                 val event = NostrEvent.signed(key, Together.KIND, listOf(listOf("t", code.tag)), content)
-                if (!pool.publish(event)) Log.w(TAG, "no relay connected for ${m::class.simpleName}")
+                if (!pool.publish(event)) {
+                    Log.w(TAG, "no relay connected for ${m::class.simpleName}")
+                    JamLog.event("relay", "no relay connected — a ${m::class.simpleName} was dropped")
+                }
+                // A chat line handed to any relay stops being a clock and
+                // becomes a tick (see [Room.sendingIds]); one that wasn't,
+                // stays a clock — that it never left is the truth of it.
+                if (m is Msg.Chat && m.id.isNotEmpty() && roomKey != null) update { r -> r.copy(sendingIds = r.sendingIds - m.id) }
             }
         }
         if (hosting) startHost() else startGuest()
+        // "Held" (see [holdFor]) is said back in batches, not once a line, so a
+        // fast chat doesn't trip the relays' meters.
+        jobs += main.launch {
+            while (true) {
+                kotlinx.coroutines.delay(1_500)
+                flushHolds()
+            }
+        }
     }
 
     fun stop(saying: Boolean) {
@@ -249,8 +284,14 @@ internal class RoomSession(
     }
 
     private fun addChat(line: ChatLine) {
-        update { it.copy(chat = (it.chat + line).takeLast(MAX_CHAT)) }
-        chatLog?.append(line)
+        // Every line is named, the system's own no less: the chat list is
+        // keyed by these names (see [TogetherScreen]), and an unnamed line
+        // would key by its place — where every line past [MAX_CHAT] shifts
+        // the whole list's keys and, with them, every bubble's own state.
+        // That shifting was the chat "reloading" under the reader's finger.
+        val named = if (line.id.isEmpty()) line.copy(id = newLineId()) else line
+        update { it.copy(chat = (it.chat + named).takeLast(MAX_CHAT)) }
+        chatLog?.append(named)
     }
 
     private fun setRate(r: Float) {
@@ -371,7 +412,10 @@ internal class RoomSession(
     private fun sendState(full: Boolean = false) {
         val p = player
         val song = p.currentSong.value
-        val track = song?.let { Track.of(it, myName) }
+        // What's playing says who put it there the same way the queue does
+        // (see [addedBy]): nobody at all when it arrived on its own — a radio
+        // rolling on from a song played alone.
+        val track = song?.let { Track.of(it, addedBy[it.videoId]) }
         // The queue says who put a song there only when someone did: added by hand,
         // or picked to play now. What arrives on its own — the radio that follows a
         // song played alone — belongs to no one and says nothing.
@@ -410,7 +454,7 @@ internal class RoomSession(
         )
         lastSent = s
         lastSentLocal = System.currentTimeMillis()
-        update { it.copy(track = track, hostPrivate = s.private, open = open, members = s.members, queue = upcoming) }
+        update { it.copy(track = track, hostPrivate = s.private, open = open, members = s.members, queue = upcoming, playing = s.playing, posMs = s.pos, posAt = s.at) }
         send(s)
     }
 
@@ -486,10 +530,21 @@ internal class RoomSession(
             }
             is Msg.Chat -> {
                 typing(from, false)
-                addChat(ChatLine(members[from]?.name ?: "Someone", msg.text.take(300), fromId = from, sticker = msg.sticker, gif = msg.gif))
+                JamLog.event("chat", "came in from ${members[from]?.name ?: "someone"}: " + listOfNotNull("text ${msg.text.length}", msg.sticker?.let { "sticker ${it.length / 1024}KB" }, msg.gif?.let { "gif link" }).joinToString(" + ") + ", line ${msg.id}")
+                addChat(ChatLine(members[from]?.name ?: "Someone", msg.text.take(2000), fromId = from, id = msg.id, sticker = msg.sticker, gif = msg.gif, reply = msg.reply))
+                // Held is half of "arrived": said back batched (see [holdFor]),
+                // so its sender can tick it as landed on a screen.
+                if (msg.id.isNotEmpty()) holdFor.add(msg.id)
             }
             is Msg.Typing -> typing(from, msg.on)
             is Msg.Voice -> voiceIn(from, msg)
+            is Msg.Read -> readIn(msg.ids)
+            is Msg.React -> reactIn(from, msg, members[from]?.name ?: "Someone")
+            is Msg.Ack -> {
+                val held = msg.ids.filter { id -> id.isNotEmpty() && state.value?.chat?.any { it.mine && it.id == id } == true }
+                if (held.isNotEmpty()) update { r -> r.copy(ackedIds = r.ackedIds + held) }
+                JamLog.event("read", "${members[from]?.name ?: "someone"} holds ${held.size} of this phone's lines")
+            }
             else -> Unit
         }
     }
@@ -676,6 +731,9 @@ internal class RoomSession(
                     it.copy(
                         phase = Phase.Live, hostName = s.host, members = withMe(s.members), open = s.open,
                         track = s.track, hostPrivate = s.private, queue = s.next,
+                        // Where the room is: said on the local clock (see [Room.nowMs]),
+                        // so the panel's own reading of it needs no clock talk.
+                        playing = s.playing, posMs = s.pos, posAt = s.at - offset,
                     )
                 }
                 if (first) addChat(ChatLine("", com.opentune.i18n.Tr.f("You joined {0}'s room", s.host), system = true))
@@ -700,10 +758,21 @@ internal class RoomSession(
             }
             is Msg.Chat -> {
                 typing(from, false)
-                addChat(ChatLine(nameOf(from), msg.text.take(300), fromId = from, sticker = msg.sticker, gif = msg.gif))
+                JamLog.event("chat", "came in from ${nameOf(from)}: " + listOfNotNull("text ${msg.text.length}", msg.sticker?.let { "sticker ${it.length / 1024}KB" }, msg.gif?.let { "gif link" }).joinToString(" + ") + ", line ${msg.id}")
+                addChat(ChatLine(nameOf(from), msg.text.take(2000), fromId = from, id = msg.id, sticker = msg.sticker, gif = msg.gif, reply = msg.reply))
+                // Held is half of "arrived": said back batched (see [holdFor]),
+                // so its sender can tick it as landed on a screen.
+                if (msg.id.isNotEmpty()) holdFor.add(msg.id)
             }
             is Msg.Typing -> typing(from, msg.on)
             is Msg.Voice -> voiceIn(from, msg)
+            is Msg.Read -> readIn(msg.ids)
+            is Msg.React -> reactIn(from, msg, nameOf(from))
+            is Msg.Ack -> {
+                val held = msg.ids.filter { id -> id.isNotEmpty() && state.value?.chat?.any { it.mine && it.id == id } == true }
+                if (held.isNotEmpty()) update { r -> r.copy(ackedIds = r.ackedIds + held) }
+                JamLog.event("read", "${nameOf(from)} holds ${held.size} of this phone's lines")
+            }
             else -> Unit
         }
     }
@@ -875,13 +944,131 @@ internal class RoomSession(
         return suggest(song)
     }
 
-    /** Says [text], or a [sticker] as sent (see [Together]'s pack) or a GIF by [gif] URL, alone or with it. */
-    fun say(text: String, sticker: String? = null, gif: String? = null) {
-        val t = text.trim().take(300)
+    /**
+     * Says [text], or a [sticker] as sent (see [Together]'s pack) or a GIF by
+     * [gif] URL, alone or with it; [reply] names the line it answers, dragged
+     * out of on the sending phone. The line starts as a clock (see
+     * [Room.sendingIds]) and turns to a tick the moment any relay takes it.
+     */
+    fun say(text: String, sticker: String? = null, gif: String? = null, reply: Msg.Reply? = null) {
+        // Two thousand characters: a message a person actually writes, said
+        // whole — the old three-hundred cap cut real stories in half.
+        val t = text.trim().take(2000)
         if (t.isEmpty() && sticker == null && gif == null) return
         if (roomKey == null) { notice("You can chat once you're let in"); return }
-        send(Msg.Chat(t, sticker, gif))
-        addChat(ChatLine(myName, t, mine = true, fromId = me, sticker = sticker, gif = gif))
+        val id = newLineId()
+        JamLog.event(
+            "chat",
+            "sending " + listOfNotNull(
+                "text ${t.length}",
+                sticker?.let { "sticker ${it.length / 1024}KB" },
+                gif?.let { "gif link" },
+                reply?.let { "answer to ${it.id}" },
+            ).joinToString(" + ") + ", line $id",
+        )
+        send(Msg.Chat(t, sticker, gif, id, reply))
+        update { it.copy(sendingIds = it.sendingIds + id) }
+        addChat(ChatLine(myName, t, mine = true, fromId = me, id = id, sticker = sticker, gif = gif, reply = reply))
+    }
+
+    /** A chat line's own name: short, unique while it matters, and never a message by itself. */
+    private fun newLineId() = java.util.UUID.randomUUID().toString().take(8)
+
+    // ---------------- reactions ----------------
+
+    /** The emoji set on each line, by whose phone: line id → sender id → (emoji, name at the time). */
+    private val reacts = HashMap<String, HashMap<String, Pair<String, String>>>()
+
+    /**
+     * Sets [emoji] on the chat line [id] — or takes this phone's own off,
+     * when it's the same one already there (a toggle, the way WhatsApp's
+     * heart works). Ours is shown at once; theirs on arrival.
+     */
+    fun react(id: String, emoji: String) {
+        if (roomKey == null) return
+        val mine = synchronized(reacts) { reacts[id]?.get(me)?.first }
+        val take = if (mine == emoji) "" else emoji
+        send(Msg.React(id, take))
+        reactIn(me, Msg.React(id, take), myName)
+        JamLog.event("chat", "reacted $take on line $id")
+    }
+
+    /** A reaction arrived: kept on its line (an empty [msg.emoji] takes the sender's back off), shown as it stands. */
+    private fun reactIn(from: String, msg: Msg.React, name: String) {
+        val r = state.value ?: return
+        if (r.chat.none { it.id == msg.id }) return
+        synchronized(reacts) {
+            val line = reacts.getOrPut(msg.id) { HashMap() }
+            if (msg.emoji.isEmpty()) line.remove(from) else line[from] = msg.emoji to name
+        }
+        pushReactions()
+    }
+
+    /** The reactions as the room shows them: one entry per emoji per line, with who set it and whether this phone did. */
+    private fun pushReactions() {
+        val r = state.value ?: return
+        val shown = r.chat.mapTo(HashSet()) { it.id }
+        val out = HashMap<String, List<Together.Reaction>>()
+        synchronized(reacts) {
+            reacts.forEach { (lineId, by) ->
+                if (lineId in shown && by.isNotEmpty()) {
+                    out[lineId] = by.entries.groupBy({ it.value.first }).map { (emoji, people) ->
+                        Together.Reaction(emoji, people.joinToString(", ") { it.value.second }, people.any { it.key == me })
+                    }.sortedBy { it.emoji }
+                }
+            }
+        }
+        update { it.copy(reactions = out) }
+    }
+
+    /**
+     * The chat is on screen: everyone whose lines this phone can see is told,
+     * so their senders tick them as read (see [Msg.Read]). Each line is
+     * named once; nothing is said again about what's already been said —
+     * unless [force], which says it all again: a moment with no relay
+     * connected drops what it was carrying (see the outbox), and the ticks a
+     * lost read owed still have to land. What's said is also remembered in
+     * the room itself, so anywhere the chat is carried, unread can be told
+     * from read.
+     */
+    fun readChat(force: Boolean = false) {
+        val r = state.value ?: return
+        val ids = r.chat.filter { !it.mine && !it.system && it.id.isNotEmpty() && (force || it.id !in acked) }.map { it.id }
+        if (ids.isEmpty() || roomKey == null) return
+        ids.forEach { acked.add(it) }
+        update { it.copy(readMine = it.readMine + ids) }
+        JamLog.event("read", "told the room $ids were seen${if (force) " (again, after a drop)" else ""}")
+        send(Msg.Read(ids))
+    }
+
+    /** The lines this phone has already told the room it read: see [readChat]. */
+    private val acked = HashSet<String>()
+
+    /**
+     * Others' lines this phone holds and hasn't said so yet (see [Msg.Ack]):
+     * said back in one batch a moment later, so a chat arriving fast doesn't
+     * say "held" once per line — the room's events are metered (see the
+     * relays' "60/60s").
+     */
+    private val holdFor = HashSet<String>()
+    private fun flushHolds() {
+        if (holdFor.isEmpty() || roomKey == null) return
+        val ids = ArrayList<String>(holdFor)
+        holdFor.clear()
+        send(Msg.Ack(ids))
+        JamLog.event("read", "told the room we hold ${ids.size} lines")
+    }
+
+    /** Our own lines [ids], said to have been on someone's screen: ticked as
+     * read (see [Msg.Read]), and kept, so a restart doesn't un-read them. */
+    private fun readIn(ids: List<String>) {
+        if (ids.isEmpty()) return
+        val mine = state.value?.chat?.filter { it.mine }?.map { it.id }?.toSet() ?: return
+        val seen = ids.filter { it in mine }
+        if (seen.isEmpty()) return
+        update { r -> r.copy(seenIds = (r.seenIds + seen).filter { id -> r.chat.any { it.mine && it.id == id } }.toSet()) }
+        chatLog?.seen(seen)
+        JamLog.event("read", "${seen.size} of mine seen on someone's screen (${state.value?.seenIds?.size ?: 0} total)")
     }
 
     private fun nameOf(id: String): String =
@@ -953,7 +1140,9 @@ internal class RoomSession(
         val clip = Together.VoiceClip(id, cfg, frames, ms, complete, live)
         update { r ->
             val i = r.chat.indexOfFirst { it.voice?.id == id }
-            val line = ChatLine(name, "", mine = mine, fromId = from, voice = clip)
+            // A voice line is named by its clip, so it can be ticked as read
+            // like any line (see [Msg.Read]).
+            val line = ChatLine(name, "", mine = mine, fromId = from, id = id, voice = clip)
             r.copy(chat = if (i >= 0) r.chat.toMutableList().also { it[i] = line.copy(at = r.chat[i].at) } else (r.chat + line).takeLast(MAX_CHAT))
         }
     }
