@@ -61,3 +61,21 @@ mapping.txt
 *.hprof
 *.prof
 release/
+
+# Extra del monorepo (iOS, web, sitio)
+ios/OpenTune.xcodeproj/
+ios/build/
+ios/Payload/
+ios/*.ipa
+ios/OpenTuneCore/.build/
+ios/OpenTune/Info.plist
+website-reports/
+*.whl
+/web/**/node_modules/
+/web/**/dist/
+/web/extension/.wxt/
+/web/extension/.output/
+/web/app/public/downloads/
+/web/extension/public/icon/
+/web/fixtures/
+.impeccable/

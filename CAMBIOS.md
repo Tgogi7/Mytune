@@ -5,6 +5,48 @@ Todo verificado: el proyecto compila completo (APK debug incluido, con el
 código nativo de core). Abre la carpeta en Android Studio y compila como
 siempre; nada de tu configuración del servidor Debian cambia.
 
+## 0a. NUEVO (la ronda del escritorio: Mytune para Windows)
+
+**El repo ahora es el monorepo completo del oficial**
+- Este repositorio ya no es solo Android: es el monorepo del NepTune
+  oficial (con su historia) más TODO nuestro trabajo encima. En la misma
+  carpeta viven ahora la app Android (la tuya, exacta a como estaba), la
+  app de escritorio para Windows/macOS/Linux (desktop/), y el resto de
+  plataformas del oficial (TV, reloj, iOS, web — sin tocar, para que las
+  futuras actualizaciones del oficial entren baratas). app/ y core/ son
+  EXACTAMENTE los de tu GitHub: para las amigas no cambia un píxel, y la
+  APK que salga de aquí es la misma de siempre.
+
+**La versión de PC (desktop/) ya habla TODO nuestro idioma del jam**
+- El chat completo: reacciones con emojis (pasando el ratón por la burbuja),
+  respuestas citadas, «escribiendo…», los ticks de leído (relojito mientras
+  viaja, un tick entregado, dos grises en pantalla, dos blancos leídos),
+  y textos de hasta 2000 caracteres.
+- Los stickers del teléfono Y la búsqueda de GIFs de Tenor, con scroll
+  infinito: una hoja encima del campo de escribir (botoncito de rejilla =
+  stickers, del infinito = GIFs). Los stickers se importan desde el disco
+  del PC (botón «Add pictures») y se borran con la X al pasar el ratón.
+- Las notas de voz: se ESCUCHAN en el PC (botón de play en la burbuja) y se
+  GRABAN desde el PC (el micrófono en el campo de escribir). El audio va
+  por AAC con FFmpeg, el mismo formato del teléfono: nadie nota quién
+  habló desde dónde.
+- La llamada de la sala: botón «Call the room» en la cabecera; al entrar,
+  el micro abre y solo envía cuando hablas (la puertecita verde en los
+  avatares de quien habla). Silenciar y salir de la llamada, ahí mismo.
+- La cola de la sala, como todos la ven, con ARRASTRE DE RATÓN: agarra la
+  agarradera, lleva la canción, suéltala. Con su «pedida por Fulanito».
+  El anfitrión mueve; un invitado, si el anfitrión da los controles.
+- El proxy Debian de la música también en el PC: Ajustes → Playback →
+  Music proxy (dirección, token y calidad, los mismos campos del móvil).
+  Cuando la VPN bloquee el audio, el PC también lo esquiva por tu servidor.
+- Verificado aquí: :desktop:compileKotlin sin errores y los 175 tests del
+  escritorio en verde (incluida una sala real anfitrión+invitado).
+
+**Cómo se arranca la de PC** (guía completa en MYTUNE-WINDOWS.md)
+- En Windows con Java 17+: `gradlew :desktop:run` y se abre la ventana.
+- El instalador (setup.exe + msi) lo fabrica gratis GitHub Actions al
+  pushear con etiqueta — llega hecho, sin compilar nada a mano.
+
 ## 0b. NUEVO (ronda del arrastre fino, los GIFs y el plan del DJ)
 
 **La cola se arrastra como debe**
