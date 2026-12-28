@@ -35,20 +35,39 @@ object Together {
     const val KIND = 21420
     /** How long after the app died a room is still worth rejoining by itself. */
     private const val REJOIN_WITHIN_MS = 15 * 60_000L
+    /**
+     * The public relays a room listens on and publishes through. Each was
+     * tried the way a room uses it — signed events every two seconds for a
+     * minute — and only those that took every one are listed. Left out, for
+     * what they did: relay.damus.io (bans after six events), nos.lol,
+     * nostr.mom and relay.nostr.band (no longer answer), nostr-pub.wellorder.net
+     * (503) and nostr.oxtr.dev (blocks this kind). The house's own relay
+     * (see [ownRelay]) comes ahead of all of them when one is set.
+     */
     val RELAYS = listOf(
         "wss://relay.primal.net",
         "wss://relay.snort.social",
-        "wss://relay.damus.io",
-        "wss://nos.lol",
-        "wss://nostr.mom",
         "wss://relay.nostr.net",
-        "wss://nostr-pub.wellorder.net",
         "wss://offchain.pub",
-        // Two more shoulders for the traffic, so a moment of rate-limiting on
-        // some doesn't leave a message with nowhere to go.
-        "wss://relay.nostr.band",
-        "wss://nostr.oxtr.dev",
+        "wss://dev.relay.stream",
+        "wss://bucket.coracle.social",
+        "wss://blossom.circum.space",
+        "wss://gnostr.com",
+        "wss://bitcoiner.social",
+        "wss://hasky.chat",
+        "wss://archive.purplerelay.com",
+        "wss://fanfares.nostr1.com",
     )
+
+    /**
+     * The house's own relay (see SERVIDOR-DEBIAN.md): a Nostr relay run on
+     * the Debian server, with no one else's rate limits. When set, every
+     * relay connection tries it first, and publishing rests on it first.
+     */
+    @Volatile var ownRelay: String? = null
+
+    /** The relays a room uses: the house's own first, then the public ones, each once. */
+    fun relayUrls(): List<String> = (listOfNotNull(ownRelay?.trim()?.takeIf { it.startsWith("ws://") || it.startsWith("wss://") }) + RELAYS).distinct()
 
     enum class Phase { Connecting, FindingHost, Waiting, Live, LostHost, Ended }
 
@@ -69,6 +88,8 @@ object Together {
         val gif: String? = null,
         /** The line this one answers, dragged out of on this phone or another (see [Msg.Reply]). */
         val reply: Msg.Reply? = null,
+        /** A line of the DJ's (see [DjCommands]): shown under «DJ», in the room's own style. */
+        val dj: Boolean = false,
     ) {
         /** The line as a reply names it: its kind for a picture or a clip, its own words for words. */
         fun preview(): String = when {
@@ -126,6 +147,8 @@ object Together {
         val posAt: Long = 0,
         /** The emoji each chat line wears, by line id: what arrived, from whom (see [Msg.React]). */
         val reactions: Map<String, List<Reaction>> = emptyMap(),
+        /** What the host lets the DJ do (see [DjSettings]); null when the room has none. */
+        val dj: DjSettings? = null,
     ) {
         val following get() = !hosting && phase == Phase.Live
 
@@ -163,6 +186,7 @@ object Together {
         // The house's own upload server, if the settings gave one (see
         // [GifLinks.ownHost] and SERVIDOR-DEBIAN.md).
         GifLinks.loadOwnHost(context)
+        ownRelay = prefs?.getString("own_relay", null)
         _picksPlayNow.value = prefs?.getBoolean("picks_play_now", false) ?: false
         _talkMuted.value = prefs?.getBoolean("talk_muted", false) ?: false
         _talkVolume.value = prefs?.getFloat("talk_volume", 1f) ?: 1f
@@ -200,6 +224,31 @@ object Together {
     fun setAskToJoin(on: Boolean) {
         prefs?.edit { putBoolean("ask_to_join", on) }
         session?.setAskToJoin(on)
+    }
+
+    /** What the host lets the DJ do, as the settings left it (see [DjSettings]). */
+    val dj: DjSettings
+        get() = DjSettings(
+            on = prefs?.getBoolean("dj_on", false) ?: false,
+            queue = prefs?.getBoolean("dj_queue", true) ?: true,
+            song = prefs?.getBoolean("dj_song", true) ?: true,
+        )
+
+    /** The host's DJ settings: kept, and said to the room at once (see [RoomSession.setDj]). */
+    fun setDj(settings: DjSettings) {
+        prefs?.edit {
+            putBoolean("dj_on", settings.on)
+            putBoolean("dj_queue", settings.queue)
+            putBoolean("dj_song", settings.song)
+        }
+        session?.setDj(settings)
+    }
+
+    /** Remembers [url] as the house's own relay (see [ownRelay]); blank clears it. Takes effect in the next room. */
+    fun chooseOwnRelay(url: String?) {
+        ownRelay = url?.trim()?.takeIf { it.startsWith("ws://") || it.startsWith("wss://") }
+        prefs?.edit { putString("own_relay", ownRelay) }
+        JamLog.event("relay", if (ownRelay == null) "the house's own relay was cleared" else "the house's own relay is $ownRelay")
     }
 
     // ---- voice ----
@@ -416,7 +465,7 @@ object Together {
             put("since", System.currentTimeMillis() / 1000 - 10)
         }
         val talk = TalkSink { id, _, cfg, frames, done -> if (!_talkMuted.value) voicePlayer?.talk(id, cfg, frames, done) }
-        session = RoomSession(code, clean, hosting, p, RelayPool(RELAYS, filter), _room, ::notice, main, askToJoin, talk, chatLog = RoomChatLog(appContext!!, code.tag)).also { it.start() }
+        session = RoomSession(code, clean, hosting, p, RelayPool(relayUrls(), filter).also { it.ownRelay = ownRelay }, _room, ::notice, main, askToJoin, talk, chatLog = RoomChatLog(appContext!!, code.tag)).also { it.start(); if (hosting) it.setDj(dj) }
     }
 
     /** A room still worth rejoining, if it was left under a quarter of an hour ago (and isn't over): joins again. */

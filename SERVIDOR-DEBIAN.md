@@ -140,6 +140,123 @@ Guardas, y listo: **cada sticker y GIF de la jam sube primero a tu
 servidor**. El log de la jam lo dice claramente
 (`hosted 524KB on the house's own server`), así lo ves trabajando.
 
+## Paso 6 — Tu propio relay de Nostr (la jam sin límites ajenos)
+
+> **Actualización del 29/12/2026:** el veredicto de arriba ("la jam se queda
+> en los relays públicos") cambia a medias. Los públicos **siguen** siendo el
+> respaldo, pero ya no conviene que sean lo único: en 16 minutos de sala un
+> teléfono recibió 1 260 rechazos ("banned", "blocked", "rate-limited") de
+> relays que limitan cuánto se publica, y de 10 relays de la lista solo 4
+> respondían de verdad. Eso es lo que hay detrás del "se perdió el contacto
+> con el anfitrión".
+>
+> La solución no es mudar el chat entero a tu servidor (eso sí seguiría siendo
+> un punto único de falla), sino **añadir tu servidor como el primer relay**,
+> con los públicos de respaldo. Un relay Nostr es un binario pequeño, sin
+> base de datos que mantener, que solo pasa mensajes cifrados de un lado a
+> otro: no puede leer nada de la sala.
+
+### 1. Instalar el relay (con Docker, lo más simple)
+
+El proyecto se llama **nostr-rs-relay** (https://github.com/scsibug/nostr-rs-relay).
+No publica binarios sueltos: la vía cómoda es su imagen de Docker.
+
+```bash
+sudo apt install -y docker.io
+sudo docker run -d --name nostr-relay --restart unless-stopped \
+  -p 127.0.0.1:8080:8080 \
+  -v /opt/nostr-relay:/usr/src/app/data \
+  scsibug/nostr-rs-relay:latest
+```
+
+Con eso escucha en el puerto **8080** de la propia máquina, solo en local
+(Caddy lo publica con HTTPS en el paso 3). Los mensajes de la sala son
+efímeros (el relay los pasa y no los guarda), así que no crece.
+
+Si prefieres sin Docker, se compila desde el código (tarda unos minutos):
+
+```bash
+sudo apt install -y build-essential cmake protobuf-compiler pkg-config libssl-dev curl
+curl -sSf https://sh.rustup.rs | sh -s -- -y && source ~/.cargo/env
+git clone https://github.com/scsibug/nostr-rs-relay.git && cd nostr-rs-relay
+cargo build -q -r
+sudo mkdir -p /opt/nostr-relay && sudo cp target/release/nostr-rs-relay /usr/local/bin/
+```
+
+Y para que arranque solo, `/etc/systemd/system/nostr-relay.service`:
+
+```
+[Unit]
+Description=Nostr relay para la jam de Mytune
+After=network.target
+
+[Service]
+User=www-data
+WorkingDirectory=/opt/nostr-relay
+ExecStart=/usr/local/bin/nostr-rs-relay
+Restart=always
+RestartSec=5
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload && sudo systemctl enable --now nostr-relay
+```
+
+### 2. Ver que está vivo
+
+```bash
+curl -i -N -H "Connection: Upgrade" -H "Upgrade: websocket" -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" http://127.0.0.1:8080
+```
+
+Tiene que responder `101 Switching Protocols` (o quedarse esperando: es un
+websocket, eso es buena señal). Un `404` o `connection refused` es que no
+arrancó: `sudo docker logs nostr-relay` (o `sudo journalctl -u nostr-relay`)
+dice por qué.
+
+### 3. Publicarlo con HTTPS (Caddy)
+
+Añade al `/etc/caddy/Caddyfile` un bloque **aparte** del que ya tienes, con
+su propio subdominio (el relay no admite una ruta como `/relay`):
+
+```
+relay.tudominio.com {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+Crea ese subdominio donde gestionas el dominio (en DuckDNS, `relay` es un
+alias que apunta a la misma IP). Luego:
+
+```bash
+sudo systemctl reload caddy
+```
+
+### 4. Probarlo desde fuera
+
+```bash
+# Tiene que responder "101 Switching Protocols" o quedarse esperando (es un websocket)
+curl -i -N -H "Connection: Upgrade" -H "Upgrade: websocket" -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" https://relay.tudominio.com
+```
+
+### 5. En la app
+
+Ajustes → Listen together → **"Un relay propio"** (en el PC, dentro de "Listen
+together", al final; en el celular, junto a "Un servidor tuyo"):
+
+```
+wss://relay.tudominio.com
+```
+
+Guardas. En la **próxima sala** que abras o entres, tu relay va primero: la
+app publica por él de preferencia y los públicos quedan de oyentes y
+respaldo. Si tu servidor se cae, nadie lo nota: la sala sigue por los
+públicos. El log de la jam lo dice (`the house's own relay is …` y luego
+`wss://relay.tudominio.com is carrying the room`).
+
 ## Seguridad, sin adornos
 
 - El script **solo acepta imágenes** de ≤20 MB y les pone nombres

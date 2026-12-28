@@ -1095,4 +1095,18 @@ private fun ListenTogetherSection() {
             role = Role.Button,
         )
     }
+    // The house's own relay (see SERVIDOR-DEBIAN.md): no public limits on what a room may say.
+    var relay by remember { mutableStateOf(com.opentune.data.together.Together.ownRelay ?: "") }
+    Section(
+        "A relay of your own",
+        footer = "Rooms travel through public relays, which limit how much a device may say and sometimes refuse it — that is a room losing its host. A relay on your own server has no such limits: every room uses it first, the public ones only as backup.",
+    ) {
+        FieldRow(
+            "Relay address",
+            relay,
+            { url -> relay = url; com.opentune.data.together.Together.chooseOwnRelay(url.ifBlank { null }) },
+            placeholder = "wss://relay.yourserver.com",
+            detail = "Like wss://relay.yourserver.com — empty and only the public relays are used. Takes effect in the next room.",
+        )
+    }
 }

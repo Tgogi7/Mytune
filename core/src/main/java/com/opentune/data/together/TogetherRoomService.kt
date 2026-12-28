@@ -99,9 +99,16 @@ class TogetherRoomService : Service() {
             }
         }
         if (wifi?.isHeld != true) {
-            @Suppress("DEPRECATION") // What HIGH_PERF means is exactly what a live room needs; its replacement is 29+ only.
+            // The Wi-Fi stays on while the room does, but not at full power: the
+            // high-performance mode kept the radio from ever resting between the
+            // room's small messages, and that is a large part of what a jam used
+            // to cost. Low latency (29+) is held only while the screen is on, which
+            // is when anyone is pressing buttons; otherwise the plain lock, which
+            // lets the radio doze between messages and wakes it for each one.
+            @Suppress("DEPRECATION")
+            val mode = if (android.os.Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL
             val wm = getSystemService(WIFI_SERVICE) as? WifiManager
-            wifi = wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "opentune:together-room")?.apply {
+            wifi = wm?.createWifiLock(mode, "opentune:together-room")?.apply {
                 setReferenceCounted(false)
                 acquire()
             }

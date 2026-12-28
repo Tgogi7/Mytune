@@ -53,7 +53,11 @@ private val gifCache = java.util.concurrent.ConcurrentHashMap<String, List<GifFr
 private suspend fun framesOf(url: String): List<GifFrame>? = withContext(Dispatchers.IO) {
     gifCache[url]?.let { return@withContext it }
     val bytes = runCatching {
-        Http.client.newCall(okhttp3.Request.Builder().url(url).build()).execute().use { r ->
+        // A browser's name, as the phone sends: some picture hosts answer a bare
+        // client with nothing. A call timeout, so a host that stops answering
+        // doesn't hold the bubble loading for good.
+        Http.client.newBuilder().callTimeout(40, java.util.concurrent.TimeUnit.SECONDS).build()
+            .newCall(okhttp3.Request.Builder().url(url).header("User-Agent", "Mozilla/5.0 (Android)").build()).execute().use { r ->
             if (!r.isSuccessful) return@use null
             val out = java.io.ByteArrayOutputStream()
             r.body?.byteStream()?.use { s ->

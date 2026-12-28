@@ -65,7 +65,10 @@ object GifLinks {
         val url = "https://tenor.googleapis.com/v2/search" +
             "?q=" + java.net.URLEncoder.encode(q, "UTF-8") +
             "&key=AIzaSyCZt6SSh5VgVPzD9fhyzG1DprdPRhtoaR4&client_key=tenor_web" +
-            "&limit=$limit&media_filter=gif&contentfilter=medium" +
+            // Both the full GIF and Tenor's middle size are asked for; the middle one
+            // is what a message carries (see [pick]): the same picture at 360px,
+            // a third of the weight, and so a third of the wait on every phone.
+            "&limit=$limit&media_filter=gif,mediumgif&contentfilter=medium" +
             (pos?.let { "&pos=" + java.net.URLEncoder.encode(it, "UTF-8") } ?: "")
         val body = fetch(url) ?: run {
             JamLog.event("gif", "Tenor wouldn't answer for \"$q\"")
@@ -79,7 +82,8 @@ object GifLinks {
         // once, so a page never carries a picture twice.
         val gifs = root["results"]?.jsonArray?.mapNotNull { result ->
             runCatching {
-                result.jsonObject["media_formats"]?.jsonObject?.get("gif")?.jsonObject?.get("url")?.jsonPrimitive?.content
+                val formats = result.jsonObject["media_formats"]?.jsonObject
+                listOf("mediumgif", "gif").firstNotNullOfOrNull { name -> formats?.get(name)?.jsonObject?.get("url")?.jsonPrimitive?.content }
             }.getOrNull()
         }?.distinct()?.take(limit) ?: emptyList()
         val next = root["next"]?.let { runCatching { it.jsonPrimitive.content }.getOrNull() }

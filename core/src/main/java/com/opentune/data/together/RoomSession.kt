@@ -69,24 +69,50 @@ internal interface RoomTransport {
     fun wake() {}
 }
 
+/**
+ * The DJ's brain on the host: what decides, when someone asks by command
+ * (see [DjCommands]), which songs to add. The room carries the request and
+ * shows the answers; the picking of songs is the brain's, and each app
+ * gives the room its own (see CAMBIOS.md for where this is going). A room
+ * with no brain answers honestly that the DJ isn't connected yet.
+ */
+internal interface DjBrain {
+    /** Someone let into the room asked the DJ for something. */
+    fun ask(from: String, name: String, request: Msg.DjRequest)
+}
+
 /** Where a room's voice clips go to be heard as they arrive. */
 internal fun interface TalkSink {
     /** More of clip [id], in order; [cfg] is the codec setup, [done] the clip's end. */
     fun talk(id: String, from: String, cfg: ByteArray, frames: List<ByteArray>, done: Boolean)
 }
 
-private const val HEARTBEAT_MS = 2_000L
+/**
+ * How often the host's state goes out while playing. It used to be every
+ * two seconds, to every relay at once: more radio time than a music app
+ * needs, and enough for public relays to start refusing the room's events
+ * (see CAMBIOS.md). Guests keep time from any one state — the song, the
+ * spot and when it was said — and correct themselves between them, so a
+ * state every four seconds keeps everyone in step at a third of the traffic.
+ */
+private const val HEARTBEAT_MS = 4_000L
 /** A knock not repeated for this long is someone who gave up waiting. */
 private const val REQUEST_TIMEOUT_MS = 30_000L
 /** Talk with no new piece for this long has stopped. */
 private const val TALK_QUIET_MS = 3_000L
 /** How often a guest says it's still here. Anything else it sends counts too. */
-private const val HERE_MS = 10_000L
+private const val HERE_MS = 15_000L
 /** A guest not heard from for this long has gone: several check-ins, all lost. */
-private const val MEMBER_TIMEOUT_MS = 45_000L
-private const val HOST_TIMEOUT_MS = 25_000L
+private const val MEMBER_TIMEOUT_MS = 60_000L
+/** Without a word from the host for this long, a guest says it lost touch: six heartbeats, all missing. */
+private const val HOST_TIMEOUT_MS = 24_000L
 /** Paused, the position stands still: the room needs checking on far less often. */
-private const val PAUSED_HEARTBEAT_MS = 8_000L
+private const val PAUSED_HEARTBEAT_MS = 12_000L
+/** How often the host looks at the player: a seek shows up within this, and heartbeats are sent from here. */
+private const val HOST_TICK_MS = 1_000L
+/** A guest not yet listed knocks again after this, doubling to [KNOCK_MAX_MS]: a fixed two seconds only fed the relays' meters. */
+private const val KNOCK_MS = 2_000L
+private const val KNOCK_MAX_MS = 15_000L
 /** A typing sign not refreshed in this long has stopped. */
 private const val TYPING_QUIET_MS = 5_000L
 /** How much of the room's queue is sent and shown. */
@@ -114,6 +140,10 @@ private const val SETTLE_MS = 500L
 private const val LOCAL_MS = 1_500L
 private class Member0(val name: String, var lastSeen: Long)
 
+/** The DJ's name in the chat and on the songs it adds, and the id its lines come under. */
+internal const val DJ_NAME = "DJ"
+internal const val DJ_ID = "dj"
+
 /**
  * One phone's part in one room. The player, the relays, where the room's
  * state is published and the scope it runs in all come from outside, so
@@ -134,6 +164,8 @@ internal class RoomSession(
     private val chatLog: RoomChatLog? = null,
     private val hereMs: Long = HERE_MS,
     private val memberTimeoutMs: Long = MEMBER_TIMEOUT_MS,
+    /** The DJ's brain on the host (see [DjBrain]); null answers that it isn't connected. */
+    private val djBrain: DjBrain? = null,
 ) {
     private val key = Schnorr.newPrivateKey()
     private val me = Schnorr.publicKey(key).toHex()
@@ -160,6 +192,8 @@ internal class RoomSession(
     // host
     private var seq = 0L
     private var open = false
+    /** What the host lets the DJ do (see [DjSettings]); carried in every state so every phone knows. */
+    private var dj = DjSettings()
     private var lastSent: Msg.State? = null
     private var lastSentLocal = 0L
     /** Who put each queued song in the room's queue, by id; songs the host plays itself need no entry. */
@@ -287,6 +321,8 @@ internal class RoomSession(
 
     fun stop(saying: Boolean) {
         JamLog.event("room", "leaving ${code.pretty}")
+        // The room's last lines reach the disk now, not whenever something else happens.
+        JamLog.flush()
         if (saying) send(if (hosting) Msg.End else Msg.Bye)
         // Left on purpose: the conversation is over for good, not paused.
         if (saying) chatLog?.clear()
@@ -347,7 +383,7 @@ internal class RoomSession(
         jobs += main.launch { p.seeks.collect { sendState() } }
         jobs += main.launch {
             while (isActive) {
-                delay(500)
+                delay(HOST_TICK_MS)
                 val now = System.currentTimeMillis()
                 val sent = lastSent
                 val pos = p.currentPositionMs()
@@ -475,6 +511,7 @@ internal class RoomSession(
             nextSame = same,
             members = memberList(),
             open = open,
+            dj = dj.takeIf { it.on },
         )
         val before = lastSent
         lastSent = s
@@ -484,8 +521,48 @@ internal class RoomSession(
         if (track?.id != before?.track?.id || s.playing != before?.playing) {
             JamLog.event("room", "host: ${if (s.playing) "playing" else "paused"} ${track?.title ?: "nothing"}")
         }
-        update { it.copy(track = track, hostPrivate = s.private, open = open, members = s.members, queue = upcoming, playing = s.playing, posMs = s.pos, posAt = s.at) }
+        update { it.copy(track = track, hostPrivate = s.private, open = open, members = s.members, queue = upcoming, playing = s.playing, posMs = s.pos, posAt = s.at, dj = s.dj) }
         send(s)
+    }
+
+    /** The host's DJ settings (see [DjSettings]): said to the room at once. */
+    fun setDj(settings: DjSettings) {
+        if (!hosting) return
+        dj = settings
+        update { it.copy(dj = settings.takeIf { s -> s.on }) }
+        JamLog.event("dj", if (settings.on) "the DJ is on (queue ${if (settings.queue) "yes" else "no"}, song ${if (settings.song) "yes" else "no"})" else "the DJ is off")
+        sendState(full = true)
+    }
+
+    /**
+     * Songs the DJ adds, as the DJ's: the same as anyone's add — at the end
+     * of the queue, after what people asked for by hand — but saying the DJ
+     * put them there, which the queue shows on each.
+     */
+    fun djAdd(songs: List<Song>) {
+        if (!hosting) return
+        songs.forEach { song ->
+            val t = Track.of(song) ?: return@forEach
+            t.station?.let(Radio::played)
+            putAdded(t.id, DJ_NAME)
+            player.addToQueue(t.toSong())
+        }
+        if (songs.isNotEmpty()) JamLog.event("dj", "the DJ added ${songs.size} song${if (songs.size == 1) "" else "s"} to the end of the queue")
+    }
+
+    /** A line of the DJ's, for the room: shown under «DJ» everywhere. */
+    fun djLine(text: String) {
+        if (!hosting) return
+        addChat(ChatLine(DJ_NAME, text.take(2000), fromId = DJ_ID, id = newLineId(), dj = true))
+        send(Msg.DjSay(text.take(2000), kind = "line"))
+        JamLog.event("dj", "said to the room: ${text.take(80)}")
+    }
+
+    /** A line of the DJ's for [to] alone: the choices before a song, or why not. */
+    fun djPrivate(to: String, text: String, kind: String = "notice", options: List<String> = emptyList()) {
+        if (!hosting) return
+        send(Msg.DjSay(text.take(2000), to = to, kind = kind, options = options))
+        JamLog.event("dj", "said to ${members[to]?.name ?: "someone"} privately: ${text.take(80)}")
     }
 
     private fun hostHandle(from: String, msg: Msg) {
@@ -576,6 +653,18 @@ internal class RoomSession(
                 val held = msg.ids.filter { id -> id.isNotEmpty() && state.value?.chat?.any { it.mine && it.id == id } == true }
                 if (held.isNotEmpty()) update { r -> r.copy(ackedIds = r.ackedIds + held) }
                 JamLog.event("read", "${members[from]?.name ?: "someone"} holds ${held.size} of this phone's lines")
+            }
+            // A command's request: the host's alone, never said to the room (see [DjBrain]).
+            is Msg.DjRequest -> {
+                val who = members[from]?.name ?: "Someone"
+                JamLog.event("dj", who + " asked by command: " + msg.action + (if (msg.count > 1) " x" + msg.count else "") + " '" + msg.text.take(80) + "'")
+                if (!dj.on || (if (msg.action == "queue") !dj.queue else !dj.song)) {
+                    djPrivate(from, com.opentune.i18n.Tr.t("The DJ isn't taking that request in this room"))
+                } else {
+                    val brain = djBrain
+                    if (brain == null) djPrivate(from, com.opentune.i18n.Tr.t("The DJ heard you, but its song-picking isn't connected in this build yet"))
+                    else brain.ask(from, who, msg)
+                }
             }
             else -> Unit
         }
@@ -694,15 +783,23 @@ internal class RoomSession(
             // Knocking starts again whenever the host's list leaves this phone
             // out (it stopped hearing us) or the host goes quiet.
             var lastHere = 0L
+            var knockWait = KNOCK_MS
             while (isActive) {
                 val now = System.currentTimeMillis()
                 val listed = roomKey != null && last?.members?.any { it.id == me } == true
                 val lost = state.value?.phase == Phase.LostHost
                 if (pool.connected.value > 0) {
-                    if (!listed || lost) send(Msg.Hello(myName))
-                    else if (now - lastHere >= hereMs) { send(Msg.Here(myName)); lastHere = now }
+                    if (!listed || lost) {
+                        send(Msg.Hello(myName))
+                        // Knocking again and again as fast as before only adds to what
+                        // the relays are already refusing; each try waits longer.
+                        knockWait = (knockWait * 2).coerceAtMost(KNOCK_MAX_MS)
+                    } else {
+                        knockWait = KNOCK_MS
+                        if (now - lastHere >= hereMs) { send(Msg.Here(myName)); lastHere = now }
+                    }
                 }
-                delay(minOf(2_000L, hereMs))
+                delay(if (listed && !lost) minOf(2_000L, hereMs) else knockWait)
             }
         }
         jobs += main.launch {
@@ -724,7 +821,10 @@ internal class RoomSession(
                 val r = state.value ?: continue
                 if (r.phase == Phase.Live && System.currentTimeMillis() - lastAt > HOST_TIMEOUT_MS) {
                     update { it.copy(phase = Phase.LostHost) }
-                    JamLog.event("room", "lost touch with the host (${HOST_TIMEOUT_MS / 1000}s without a word)")
+                    // What the room looked like when the host went quiet: how long since its
+                    // last word, which state that was, and how many relays were carrying the room.
+                    val silent = (System.currentTimeMillis() - lastAt) / 1000
+                    JamLog.event("room", "lost touch with the host (${silent}s without a word; last state #${last?.seq}, '${last?.track?.title ?: "nothing"}'; ${pool.connected.value} relays connected)")
                     notice("Lost touch with the host")
                     setRate(1f)
                 }
@@ -766,6 +866,7 @@ internal class RoomSession(
                 val s = if (msg.nextSame) msg.copy(next = last?.next ?: emptyList()) else msg
                 val first = last == null
                 if (first) JamLog.event("room", "the host answered: ${s.host}, ${s.members.size} in, ${s.next.size} queued")
+                else if (state.value?.phase == Phase.LostHost) JamLog.event("room", "the host is back: state #${s.seq}, ${s.members.size} in")
                 val before = last?.members?.map { it.id }?.toSet()
                 last = s
                 lastAt = now
@@ -810,6 +911,11 @@ internal class RoomSession(
             is Msg.Voice -> voiceIn(from, msg)
             is Msg.Read -> readIn(msg.ids)
             is Msg.React -> reactIn(from, msg, nameOf(from))
+            // The DJ's lines: the room's, or this phone's alone (see [Msg.DjSay]).
+            is Msg.DjSay -> if (msg.to.isEmpty() || msg.to == me) {
+                JamLog.event("dj", if (msg.to.isEmpty()) "the DJ said to the room: " else "the DJ said to me: ")
+                addChat(ChatLine(DJ_NAME, msg.text.take(2000), fromId = DJ_ID, id = newLineId(), dj = true))
+            }
             is Msg.Ack -> {
                 val held = msg.ids.filter { id -> id.isNotEmpty() && state.value?.chat?.any { it.mine && it.id == id } == true }
                 if (held.isNotEmpty()) update { r -> r.copy(ackedIds = r.ackedIds + held) }
@@ -998,6 +1104,25 @@ internal class RoomSession(
         val t = text.trim().take(2000)
         if (t.isEmpty() && sticker == null && gif == null) return
         if (roomKey == null) { notice("You can chat once you're let in"); return }
+        // A message that begins with "/" or "@" is read as a command (see
+        // [DjCommands]): one that's real stays here or goes to the host alone;
+        // one that isn't is the plain text it always was.
+        if (sticker == null && gif == null && reply == null) when (val cmd = DjCommands.parse(t, state.value?.dj, hosting)) {
+            is DjCommands.Parsed.Local -> {
+                JamLog.event("dj", "a command answered here: " + t.take(40))
+                cmd.lines.forEach { addChat(ChatLine("", it, system = true)) }
+                return
+            }
+            is DjCommands.Parsed.Request -> {
+                val id = newLineId()
+                val what = if (cmd.action == "queue") com.opentune.i18n.Tr.f("{0} songs like: {1}", cmd.count, cmd.text) else cmd.text
+                addChat(ChatLine(myName, com.opentune.i18n.Tr.f("Asked the DJ for {0}", what), mine = true, fromId = me, id = id))
+                JamLog.event("dj", "asking the DJ by command: " + cmd.action + " '" + what + "', line " + id)
+                send(Msg.DjRequest(cmd.action, cmd.text, cmd.count, id))
+                return
+            }
+            DjCommands.Parsed.Plain -> Unit
+        }
         val id = newLineId()
         JamLog.event(
             "chat",

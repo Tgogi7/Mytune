@@ -68,6 +68,11 @@ sealed interface Msg {
         val members: List<Member> = emptyList(),
         /** Guests may control playback, not only add songs. */
         val open: Boolean = false,
+        /**
+         * What the host lets the DJ do (see [DjSettings]); null or off when the
+         * room has no DJ. Older versions that don't know the field skip it.
+         */
+        val dj: DjSettings? = null,
     ) : Msg
 
     /** The host closed the room. */
@@ -98,6 +103,22 @@ sealed interface Msg {
         /** The message this one answers, when it was dragged out of (see [Reply]); null for a plain line. */
         val reply: Reply? = null,
     ) : Msg
+
+    // ---- The DJ (see [DjCommands]): a request goes to the host alone, never to the room. ----
+
+    /**
+     * Someone asking the host's DJ for something: [action] is "queue" (a queue
+     * of [count] songs like [text] describes) or "song" (one song named or
+     * described by [text]). Carries the asker's chat line [id] so the answer can name it.
+     */
+    @Serializable @SerialName("djreq") data class DjRequest(val action: String, val text: String, val count: Int = 1, val id: String = "") : Msg
+
+    /**
+     * A line of the DJ's. With [to] empty it's the room's to see, as a line under
+     * the name «DJ»; with [to] set it's for that member alone — the choices it
+     * offers before playing a song ([kind] "confirm"), or why it couldn't ("notice").
+     */
+    @Serializable @SerialName("djsay") data class DjSay(val text: String, val to: String = "", val kind: String = "line", val options: List<String> = emptyList()) : Msg
 
     /** Someone is writing, or has stopped; not kept, only shown. */
     @Serializable @SerialName("typing") data class Typing(val on: Boolean) : Msg

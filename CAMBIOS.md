@@ -5,6 +5,104 @@ Todo verificado: el proyecto compila completo (APK debug incluido, con el
 código nativo de core). Abre la carpeta en Android Studio y compila como
 siempre; nada de tu configuración del servidor Debian cambia.
 
+## NUEVO — ronda del 29 de diciembre: relays, batería, GIF, chat y el camino del DJ
+
+**Por qué se perdía el contacto con el anfitrión (y se gastaba tanta batería)**
+- El log de 16 minutos que pasaste lo dice: **1 260 eventos rechazados** por
+  los relays públicos (damus.io baneó al teléfono a los 32 segundos de abrir
+  la sala; oxtr.dev bloquea este tipo de mensajes), y de los 10 relays de la
+  lista solo 4 respondían de verdad (nos.lol, nostr.mom y relay.nostr.band
+  están muertos; wellorder responde 503). Por eso la app decía "5 o 6 relays".
+- El anfitrión publicaba su estado cada 2 segundos a los 10 relays a la vez:
+  5 eventos por segundo saliendo del teléfono, con el PC de la casa contando
+  en la misma IP. Los relays tienen límites y lo castigaron.
+- Probeta aparte: publiqué eventos firmados como lo hace la app, cada 2 s,
+  durante un minuto, en cientos de relays públicos. **La lista nueva tiene 12
+  que aceptaron los 20 eventos seguidos** (primal, snort, nostr.net,
+  offchain, dev.relay.stream, bucket.coracle.social, blossom.circum.space,
+  gnostr.com, bitcoiner.social, hasky.chat, archive.purplerelay.com,
+  fanfares.nostr1.com). damus y los muertos salieron.
+
+**Los relays: publicar menos, publicar mejor**
+- Cada evento se publica ahora en **los 3 relays más sanos** (los que tomaron
+  eventos hace menos tiempo), no en todos; uno que rechaza se deja reposar
+  (2 min, o 15 si fue un ban) y el siguiente toma su lugar. Todos los relays
+  siguen oyendo, así el invitado oye al anfitrión por los que compartan.
+- Latido del anfitrión: cada **4 s** (12 s en pausa) en vez de 2 s. Los
+  invitados ya calculan la posición entre latidos; se mantienen en paso igual.
+- El invitado que no ve al anfitrión "toca la puerta" con espera creciente
+  (2, 4, 8… hasta 15 s) en vez de cada 2 s fijo.
+- Resultado: de 5 eventos/s a 0,75 eventos/s desde el anfitrión (85 % menos).
+
+**Un relay propio (tu Debian), ya soportado**
+- Ajustes → Listen together → **"Un relay propio"** (celular: junto a "Un
+  servidor tuyo"; PC: al final de Listen together). Con la dirección puesta,
+  tu relay va primero y los públicos quedan de respaldo: si tu servidor se
+  cae, la sala sigue sin que nadie lo note. Las instrucciones de montarlo
+  (Docker + Caddy, 10 minutos) están en `SERVIDOR-DEBIAN.md`, paso 6.
+
+**Batería en la jam**
+- El lock de Wi-Fi pasa de "alto rendimiento" (la radio nunca descansa) a
+  baja latencia con pantalla encendida y normal con pantalla apagada.
+- El log de la jam ya no escribe en la flash una vez por línea: junta las
+  líneas en memoria y las escribe cada 2 s; los rechazos de un relay se
+  resumen (una línea por relay por minuto, con el conteo) en vez de 1 260
+  líneas. Antes el log era el escritor más ocupado de la sala.
+- El sondeo del anfitrión baja de cada 500 ms a cada 1 s.
+- El diagnóstico "Se perdió el contacto con el anfitrión" ahora dice en el
+  log cuántos segundos en silencio, cuál fue el último estado y cuántos
+  relays había; y anota cuando el anfitrión vuelve.
+- Sin jam: Connect (la sincronización entre tus dispositivos) usa los mismos
+  relays con un latido cada 1 s cuando tienes sesión iniciada; se beneficia
+  de los cambios de relays, pero si no lo usas, apágalo. El análisis completo,
+  con cómo medir el resto con `adb`, está en `Analisis-Bateria-y-Relays.md`.
+
+**Los GIFs que se quedaban "cargando" en el celular**
+- La causa: la búsqueda pedía a Tenor el GIF a tamaño completo, y uno de los
+  que enviaste pesa **12,8 MB**; el celular cortaba a 6 MB y lo rechazaba en
+  silencio (en el PC bajaba entero, por eso allí salía, lento). Ahora se pide
+  el formato mediano de Tenor (la misma imagen a 360 px, 3–4 veces más
+  ligero), el tope del celular sube a 20 MB y las descargas llevan un
+  identificador de navegador y un tiempo máximo.
+- Los GIF ya vistos se guardan en memoria: al bajar y volver a subir por el
+  chat ya no se descargan y se reinician desde el primer fotograma.
+
+**El chat del PC se baja solo cuando llega algo**
+- Se arregló lo de "solo baja cuando envío yo": la lista decidía si estabas al
+  final *después* de que la línea nueva ya estaba dentro, y por eso nunca
+  estaba al final. Ahora lo recuerda de antes, y si ruedas hasta el final
+  vuelve a seguirte; si te alejas, te deja leer.
+
+**Traducciones: 705 textos más en español**
+- El buscador de textos del repo nunca miraba la carpeta `desktop/`: había
+  **717 textos del PC sin traducir**, y 194 viejos de Android. Se tradujeron
+  los que son de pantalla (se descartaron SQL, rutas e identificadores) y se
+  añadieron a `es.json`. El buscador ahora incluye `desktop/`, así la próxima
+  ronda no se escapa nada. Los otros idiomas siguen como estaban.
+
+**El DJ: el camino preparado (Android y PC)**
+- Comandos: un mensaje que empieza con `/` o `@` (solo al inicio) se lee como
+  comando. `/ayuda` muestra lo que se puede pedir; `/cola 10 reggaeton para
+  bailar` pide una cola; `/cancion despacito` (o un pedazo de letra) pide
+  una. Un comando válido **no se envía a los demás**; uno que no existe
+  (`/hola`) se manda como texto normal. Acepta nombres en español e inglés.
+- Mientras escribes uno, el chat muestra encima del campo qué acepta el DJ
+  (o que está apagado).
+- En los ajustes de la sala (anfitrión): tarjeta **"El DJ"** con tres
+  interruptores (encendido, colas por comando, una canción por comando).
+- Protocolo nuevo, compatible hacia atrás: el estado dice qué permite el DJ;
+  las peticiones van solo al anfitrión; las líneas del DJ entran bajo «DJ».
+- Lo que falta y es la fase 1 del plan: el "cerebro" que elige las
+  canciones (`DjBrain`). Por ahora el anfitrión responde al que pide que aún
+  no está conectado. El plan completo, reescrito según tus correcciones y con
+  el análisis de qué IA usar (y por qué no necesita internet), está en
+  `Plan-DJ-IA-v2.md`.
+
+**Verificado aquí**
+- `:desktop:compileKotlin` sin errores; `:desktop:test` en verde: **176
+  tests, 0 fallos** (los de red viva y capturas se saltan solos);
+  `:app:compileDebugKotlin` compila con estos cambios.
+
 ## 0. NUEVO (la ronda de estabilidad del PC: los bugs de la jam, uno a uno)
 
 **PC: el chat ya no se congela ni deja de recibir**

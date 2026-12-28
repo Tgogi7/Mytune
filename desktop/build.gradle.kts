@@ -86,6 +86,8 @@ val sharedFromCore = listOf(
     "com/opentune/data/account/Lan.kt",
     // Listen together: the room protocol as the phone and the web player speak it.
     "com/opentune/data/together/Nostr.kt",
+    // The DJ: the chat's commands (/ and @) and what the host lets it do.
+    "com/opentune/data/together/DjCommands.kt",
     "com/opentune/data/together/Messages.kt",
     "com/opentune/data/together/RoomSession.kt",
     "com/opentune/data/together/VoiceFrames.kt",

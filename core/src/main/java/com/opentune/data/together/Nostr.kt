@@ -103,15 +103,27 @@ data class NostrEvent(
 }
 
 /**
- * Connections to several public Nostr relays at once, all carrying one
- * subscription. Every event is sent to every connected relay and each
- * incoming event is handed on once, so a room keeps working as long as
- * any one relay does. Dropped connections come back with growing pauses.
+ * Connections to several Nostr relays at once, all carrying one
+ * subscription. Each incoming event is handed on once, so a room keeps
+ * working as long as any one relay does. Dropped connections come back
+ * with growing pauses.
+ *
+ * Publishing is narrower than listening, on purpose. A room's state goes
+ * out every few seconds, and a public relay that sees the same phone
+ * writing to ten of them at once starts refusing ("you are noting too
+ * much", then a ban — see CAMBIOS.md). So an event goes to at most
+ * [publishTo] relays: the healthiest connected ones, in order, starting
+ * with the house's own relay when one is set (see [ownRelay]). A relay
+ * that refused an event is left alone for a while, and the next one in
+ * line takes its turn. Every relay still listens, so a guest hears the
+ * host through whichever relays the two share.
  */
 class RelayPool(
     private val urls: List<String>,
     /** Every filter goes in the one subscription: an event matching any of them comes. */
     private val filters: List<JsonObject>,
+    /** How many relays an event is sent to; see the class note. */
+    private val publishTo: Int = PUBLISH_TO,
 ) : RoomTransport {
     constructor(urls: List<String>, filter: JsonObject) : this(urls, listOf(filter))
 
@@ -128,6 +140,12 @@ class RelayPool(
     }
     private val jobs = mutableListOf<Job>()
     @Volatile private var closed = false
+    /** Per relay: when it last took an event, and until when it's left alone after refusing one. */
+    private val health = HashMap<String, RelayHealth>()
+    /** Refusals since the last time they were said in the log, by relay: one line a minute, not one per event. */
+    private val refusals = HashMap<String, Pair<Long, Int>>()
+
+    private class RelayHealth { @Volatile var okAt = 0L; @Volatile var badUntil = 0L }
     /** Cuts short every relay's wait before its next try (see [wake]). */
     private val wakeups = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
 
@@ -141,6 +159,12 @@ class RelayPool(
     override fun start() {
         urls.forEach { url -> jobs += scope.launch { keepConnected(url) } }
     }
+
+    /**
+     * The house's own relay (see SERVIDOR-DEBIAN.md): when set, it's first in
+     * [urls] and so first to publish through and last to be left out.
+     */
+    @Volatile var ownRelay: String? = null
 
     private suspend fun keepConnected(url: String) {
         var backoff = 2_000L
@@ -185,9 +209,24 @@ class RelayPool(
                     JamLog.event("relay", "the room fell behind and an event was dropped")
                 }
             }
-            "OK" -> if ((msg.getOrNull(2) as? JsonPrimitive)?.content == "false") {
-                Log.w(TAG, "$url refused: ${msg.getOrNull(3)}")
-                JamLog.event("relay", "$url refused an event: ${msg.getOrNull(3)}")
+            "OK" -> {
+                val h = synchronized(health) { health.getOrPut(url) { RelayHealth() } }
+                if ((msg.getOrNull(2) as? JsonPrimitive)?.content == "false") {
+                    val why = msg.getOrNull(3).toString().trim('"')
+                    // A relay that refuses is left out of publishing for a while; a ban, longer.
+                    val banned = "banned" in why || "blocked" in why
+                    h.badUntil = System.currentTimeMillis() + if (banned) BANNED_REST_MS else REFUSED_REST_MS
+                    // Said once a minute per relay, with the count: a refusal per event was
+                    // a line per event, and the log itself became the busiest writer in the room.
+                    val (lastAt, n) = synchronized(refusals) { refusals[url] ?: (0L to 0) }
+                    if (System.currentTimeMillis() - lastAt > 60_000) {
+                        JamLog.event("relay", "$url refused an event: $why${if (n > 0) " ($n more since the last time said)" else ""}; publishing rests on the others for a while")
+                        synchronized(refusals) { refusals[url] = System.currentTimeMillis() to 0 }
+                    } else synchronized(refusals) { refusals[url] = lastAt to (n + 1) }
+                } else {
+                    h.okAt = System.currentTimeMillis()
+                    h.badUntil = 0
+                }
             }
             "NOTICE", "CLOSED" -> {
                 Log.w(TAG, "$url: $text")
@@ -200,7 +239,19 @@ class RelayPool(
     override fun publish(event: NostrEvent): Boolean {
         synchronized(seen) { seen[event.id] = Unit } // our own copy coming back isn't news
         val frame = buildJsonArray { add(JsonPrimitive("EVENT")); add(event.toJson()) }.toString()
-        val targets = synchronized(open) { open.toList() }.mapNotNull { synchronized(sockets) { sockets[it] } }
+        val now = System.currentTimeMillis()
+        val openNow = synchronized(open) { open.toList() }
+        val healthy = openNow.filter { url -> (synchronized(health) { health[url]?.badUntil } ?: 0L) <= now }
+        // Nothing healthy is no reason to stay quiet: better to try the ones that
+        // refused than to drop the message. Otherwise the healthiest few go first.
+        val pool = if (healthy.isEmpty()) openNow else healthy
+        val targets = pool
+            .sortedWith(
+                compareBy<String> { if (it == ownRelay) 0 else 1 } // the house's relay first
+                    .thenByDescending { url -> synchronized(health) { health[url]?.okAt } ?: 0L }, // then those that took an event most recently
+            )
+            .take(publishTo.coerceAtLeast(1))
+            .mapNotNull { synchronized(sockets) { sockets[it] } }
         targets.forEach { it.send(frame) }
         return targets.isNotEmpty()
     }
@@ -220,5 +271,11 @@ class RelayPool(
     companion object {
         private const val TAG = "RelayPool"
         private const val SUB = "room"
+        /** How many relays each event is sent to (see the class note). */
+        const val PUBLISH_TO = 3
+        /** How long a relay that refused an event is left out of publishing. */
+        private const val REFUSED_REST_MS = 2 * 60_000L
+        /** How long a relay that banned this device is left out. */
+        private const val BANNED_REST_MS = 15 * 60_000L
     }
 }

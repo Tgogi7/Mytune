@@ -47,6 +47,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -543,6 +544,26 @@ private fun RoomSettings(r: Together.Room) {
                 if (r.askToJoin) "People with the code wait until you let them in" else "Anyone with the code comes straight in",
                 r.askToJoin, { Together.setAskToJoin(it) },
             )
+            // The DJ: on, and people ask it for music from the chat with "/" or "@"
+            // (see DjCommands); what it adds goes after the songs asked for by hand.
+            val dj = r.dj ?: Together.dj
+            ToggleRow(
+                "The DJ",
+                if (dj.on) "People ask it for music from the chat with / or @ at the start of a message. What it adds goes after the songs asked for by hand, under its own name" else "Off: no commands, and nothing of it in the chat",
+                dj.on, { Together.setDj(dj.copy(on = it)) },
+            )
+            if (dj.on) {
+                ToggleRow(
+                    "Queues by command",
+                    "/queue 10 reggaeton to dance to adds that many songs like it",
+                    dj.queue, { Together.setDj(dj.copy(queue = it)) },
+                )
+                ToggleRow(
+                    "One song by command",
+                    "/song and a name, or a piece of the lyric: it confirms with whoever asked before playing it",
+                    dj.song, { Together.setDj(dj.copy(song = it)) },
+                )
+            }
         } else {
             ToggleRow(
                 "Picking a song plays it now",
@@ -617,14 +638,26 @@ private fun Chat(r: Together.Room, modifier: Modifier) {
     val recording by Together.recording.collectAsState()
     val inCall by Together.inCall.collectAsState()
     var typingJob by remember { mutableStateOf<Job?>(null) }
-    // Whether the reader sits at the conversation's end (or the newest line is
-    // their own): only then does a line arriving pull the chat down to it, so
-    // reading back — or copying something said — isn't yanked away.
-    val atEnd by androidx.compose.runtime.derivedStateOf {
-        r.chat.lastOrNull()?.mine == true || !list.canScrollForward
+    // Whether the reader sits at the conversation's end. Only then does a line
+    // arriving pull the chat down to it, so reading back — or copying something
+    // said — isn't yanked away. This is remembered from BEFORE the new line
+    // existed: asked of the list after the line is in it, "can scroll forward"
+    // is already true (the new line itself is below), and a line from someone
+    // else never pulled the chat down — only one's own did.
+    var stickToEnd by remember { mutableStateOf(true) }
+    LaunchedEffect(list) {
+        // Any scroll that ends re-measures it: wheeled or dragged back to the end,
+        // the chat follows again; wheeled away, it stops.
+        snapshotFlow { list.isScrollInProgress }.collect { scrolling ->
+            if (!scrolling) stickToEnd = !list.canScrollForward
+        }
     }
+    val lastIsMine = r.chat.lastOrNull()?.mine == true
     LaunchedEffect(r.chat.size) {
-        if (r.chat.isNotEmpty() && atEnd) list.animateScrollToItem(r.chat.lastIndex)
+        if (r.chat.isNotEmpty() && (stickToEnd || lastIsMine)) {
+            list.animateScrollToItem(r.chat.lastIndex)
+            stickToEnd = true
+        }
         if (live) Together.readChatNow()
     }
     LaunchedEffect(r.chat.size) { if (r.chat.size > 1) reactMenu = null }
@@ -689,6 +722,18 @@ private fun Chat(r: Together.Room, modifier: Modifier) {
                 (if (writers.size == 1) writers[0] else writers.joinToString()) + " typing…",
                 style = Type.caption, color = PageInk.grey, modifier = Modifier.padding(start = 18.dp, top = 4.dp),
             )
+        }
+        // A message that begins with "/" or "@" is a command (see DjCommands): while
+        // one is being written, what the room's DJ takes is listed above the box,
+        // so nobody has to remember. A command that isn't one is sent as plain text.
+        if (live && com.opentune.data.together.DjCommands.looksLikeCommand(text)) {
+            val asks = com.opentune.data.together.DjCommands.enabled(r.dj)
+            Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 4.dp)) {
+                val lines = if (asks.isEmpty()) listOf(com.opentune.i18n.Tr.t("The DJ is off in this room")) else asks.map { (cmd, what) -> "$cmd — $what" }
+                lines.forEach { line ->
+                    Text(line, style = Type.caption, color = PageInk.grey, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(vertical = 1.dp))
+                }
+            }
         }
         Row(
             Modifier.fillMaxWidth().drawBehind { drawLine(Color.Gray.copy(alpha = 0.25f), Offset(0f, 0f), Offset(size.width, 0f), 1f) }.padding(12.dp),

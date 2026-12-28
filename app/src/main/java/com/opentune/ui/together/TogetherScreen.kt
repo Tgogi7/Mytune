@@ -2047,6 +2047,22 @@ private fun ChatInPanel(
 }
 
 /**
+ * What the room's DJ takes, listed above the box while a message starts with
+ * "/" or "@" (see [DjCommands]): the commands the host allows, or that there
+ * are none. A word that turns out not to be a command is sent as plain text.
+ */
+@Composable
+private fun CommandHints(r: Together.Room) {
+    val asks = com.opentune.data.together.DjCommands.enabled(r.dj)
+    val lines = if (asks.isEmpty()) listOf(com.opentune.i18n.Tr.t("The DJ is off in this room")) else asks.map { (cmd, what) -> "$cmd — $what" }
+    Column(Modifier.fillMaxWidth().padding(start = 4.dp, bottom = 4.dp)) {
+        lines.forEach { line ->
+            Text(line, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+/**
  * The panel chat's writing box (see [ChatInPanel]): what it answers above
  * it, stickers to hand, and the line itself — the same box the room's own
  * page carries, sized for the panel it lives in.
@@ -2088,6 +2104,7 @@ private fun PanelComposer(
                 }
             }
         }
+        if (r.phase == Together.Phase.Live && com.opentune.data.together.DjCommands.looksLikeCommand(text)) CommandHints(r)
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onStickers, Modifier.size(38.dp)) {
                 Icon(ImageVector.vectorResource(AppIcons.Image), "Stickers", tint = MaterialTheme.colorScheme.primary)
@@ -2715,11 +2732,28 @@ private fun GifImage(url: String, modifier: Modifier = Modifier, onClick: (() ->
     }
 }
 
+/**
+ * GIFs already fetched, by address. A bubble that scrolls off the screen and
+ * back is drawn again from nothing, and used to fetch its GIF again — the
+ * picture restarting from its first frame each time the chat was scrolled.
+ * Kept here, the second drawing has the bytes at once. Room for a screenful
+ * of them; the oldest go first.
+ */
+private val gifBytes = object : LinkedHashMap<String, ByteArray>(32, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean = size > 24
+}
+
 /** The GIF's bytes at [url]: the address resolved (see [GifLinks]), fetched small, and checked to really be a picture. */
 private suspend fun fetchGif(url: String): ByteArray? = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+    synchronized(gifBytes) { gifBytes[url] }?.let { return@withContext it }
     runCatching {
         val direct = GifLinks.resolve(url) ?: return@runCatching null
-        com.opentune.data.Http.client.newCall(okhttp3.Request.Builder().url(direct).build()).execute().use { r ->
+        // Tenor's full-size GIFs run past 6MB (one measured: 12.8MB), and a cap
+        // there was a GIF that "kept loading" and never came. The search now sends
+        // the middle size (see [GifLinks.searchPage]); this cap only stops a truly
+        // unreasonable file.
+        com.opentune.data.Http.client.newBuilder().callTimeout(30, java.util.concurrent.TimeUnit.SECONDS).build()
+            .newCall(okhttp3.Request.Builder().url(direct).header("User-Agent", "Mozilla/5.0 (Android)").build()).execute().use { r ->
             if (!r.isSuccessful) return@runCatching null
             val body = r.body ?: return@runCatching null
             val out = java.io.ByteArrayOutputStream()
@@ -2728,7 +2762,7 @@ private suspend fun fetchGif(url: String): ByteArray? = kotlinx.coroutines.withC
                 while (true) {
                     val n = s.read(buf)
                     if (n < 0) break
-                    if (out.size() + n > 6 * 1024 * 1024) return@runCatching null
+                    if (out.size() + n > 20 * 1024 * 1024) return@runCatching null
                     out.write(buf, 0, n)
                 }
             }
@@ -2742,7 +2776,7 @@ private suspend fun fetchGif(url: String): ByteArray? = kotlinx.coroutines.withC
                 )
             if (magic) bytes else null
         }
-    }.getOrNull()
+    }.getOrNull()?.also { bytes -> synchronized(gifBytes) { gifBytes[url] = bytes } }
 }
 
 /** A sticker tapped in the chat, as big as the screen allows; tapped again, it goes away. */
@@ -2771,6 +2805,30 @@ private fun RoomSettings(r: Together.Room, modifier: Modifier = Modifier) {
                 summary = if (r.askToJoin) "People with the code wait until you let them in" else "Anyone with the code comes straight in",
                 icon = ImageVector.vectorResource(AppIcons.HowToReg),
             )
+            RowDivider()
+            // The DJ: on, and people ask it for music from the chat with "/" or "@"
+            // at the very start of a message (see DjCommands); what it adds goes after
+            // the songs asked for by hand, under its own name.
+            val dj = r.dj ?: Together.dj
+            ToggleRow(
+                "The DJ", dj.on, { Together.setDj(dj.copy(on = it)) },
+                summary = if (dj.on) "People ask it for music from the chat with / or @ at the start of a message. What it adds goes after the songs asked for by hand, under its own name" else "Off: no commands, and nothing of it in the chat",
+                icon = ImageVector.vectorResource(AppIcons.QueueMusic),
+            )
+            if (dj.on) {
+                RowDivider()
+                ToggleRow(
+                    "Queues by command", dj.queue, { Together.setDj(dj.copy(queue = it)) },
+                    summary = "/cola 10 reggaeton para bailar adds that many songs like it",
+                    icon = ImageVector.vectorResource(AppIcons.QueueMusic),
+                )
+                RowDivider()
+                ToggleRow(
+                    "One song by command", dj.song, { Together.setDj(dj.copy(song = it)) },
+                    summary = "/cancion and a name, or a piece of the lyric: it confirms with whoever asked before playing it",
+                    icon = ImageVector.vectorResource(AppIcons.MusicNote),
+                )
+            }
         } else {
             val playNow by Together.picksPlayNow.collectAsState()
             ToggleRow(
@@ -2792,6 +2850,46 @@ private fun RoomSettings(r: Together.Room, modifier: Modifier = Modifier) {
  * sticker and GIF then travels by the house's own wire first, before the
  * public hosts. Empty takes it back to the public ones.
  */
+@Composable
+fun OwnRelayCard() {
+    val context = LocalContext.current
+    var url by remember { mutableStateOf(Together.ownRelay ?: "") }
+    Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp).roomCard().padding(16.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(ImageVector.vectorResource(AppIcons.Dns), null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.width(8.dp))
+            Text("A relay of your own", style = MaterialTheme.typography.bodyLarge)
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "Rooms travel through public relays, which limit how much a phone may say and sometimes refuse it. A relay run on your own server (see SERVIDOR-DEBIAN.md in the project) has no such limits: write its address here and every room uses it first. Leave empty for the public ones.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(10.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            BasicTextField(
+                url, { url = it }, singleLine = true,
+                textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                modifier = Modifier.weight(1f).height(ISLAND_ROW)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHighest, CircleShape),
+                decorationBox = { field ->
+                    Box(Modifier.padding(horizontal = 18.dp), contentAlignment = Alignment.CenterStart) {
+                        if (url.isEmpty()) Text("wss://relay.yourserver.com", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        field()
+                    }
+                },
+            )
+            Spacer(Modifier.width(8.dp))
+            Button(
+                onClick = { Together.chooseOwnRelay(url.ifBlank { null }); url = Together.ownRelay ?: "" },
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+            ) { Text("Save") }
+        }
+    }
+}
+
 @Composable
 fun FileHostCard() {
     val context = LocalContext.current

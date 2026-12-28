@@ -34,18 +34,42 @@ object JamLog {
     }
 
     /**
+     * Lines not yet on disk. A line used to be a file opened, written and
+     * closed — once per thing that happened, and a busy relay could refuse
+     * a hundred times a minute: the log was the busiest writer in the room,
+     * and flash writes wake the phone. Lines now gather here and go to disk
+     * together, every [FLUSH_MS] or [FLUSH_BYTES], whichever comes first
+     * (see [event]); anything that reads the file flushes first.
+     */
+    private val pending = StringBuilder()
+    @Volatile private var lastFlushAt = 0L
+
+    private const val FLUSH_MS = 2_000L
+    private const val FLUSH_BYTES = 8 * 1024
+
+    /**
      * One thing that happened, said in [text] under [tag] (chat, read, relay,
      * import, upload, gif, keyboard…). Never throws: a log that broke the app
      * it watches would log nothing at all.
      */
     fun event(tag: String, text: String) {
-        val f = file ?: return
+        if (file == null) return
         runCatching {
             synchronized(this) {
-                java.io.FileWriter(f, true).use { w -> w.appendLine("${stamp.format(java.util.Date())}  $tag  $text") }
-                // Kept to the last stretch: once it outgrows what's worth
-                // sharing, the oldest half goes. A log no one will open
-                // whole is a log no one will open.
+                pending.append(stamp.format(java.util.Date())).append("  ").append(tag).append("  ").append(text).append('\n')
+                val now = System.currentTimeMillis()
+                if (pending.length >= FLUSH_BYTES || now - lastFlushAt >= FLUSH_MS) flushLocked(now)
+            }
+        }
+    }
+
+    /** What's gathered, onto the disk now. */
+    fun flush() {
+        val f = file ?: return
+        runCatching { synchronized(this) { flushLocked(System.currentTimeMillis()) } }
+        // The trim below needs the file's real length, so it runs after the write.
+        runCatching {
+            synchronized(this) {
                 if (capBytes in 1 until Long.MAX_VALUE && f.length() > capBytes) {
                     val lines = f.readLines()
                     java.io.PrintWriter(f).use { p -> lines.drop(lines.size / 2).forEach(p::println) }
@@ -54,14 +78,27 @@ object JamLog {
         }
     }
 
+    /** Writes what's gathered; caller holds the lock. */
+    private fun flushLocked(now: Long) {
+        val f = file ?: return
+        if (pending.isNotEmpty()) {
+            java.io.FileWriter(f, true).use { w -> w.write(pending.toString()) }
+            pending.setLength(0)
+        }
+        lastFlushAt = now
+    }
+
     /** The log's own weight, in bytes; 0 when nothing's been said. */
-    fun weight(): Long = runCatching { file?.length() ?: 0L }.getOrDefault(0L)
+    fun weight(): Long = runCatching { flush(); (file?.length() ?: 0L) + pending.length }.getOrDefault(0L)
 
     /** Everything said so far, in order; "" when nothing has. */
-    fun text(): String = runCatching { file?.readText() ?: "" }.getOrDefault("")
+    fun text(): String = runCatching { flush(); file?.readText() ?: "" }.getOrDefault("")
 
     /** Forgets everything said so far. */
     fun clear() {
-        runCatching { file?.delete() }
+        runCatching {
+            synchronized(this) { pending.setLength(0) }
+            file?.delete()
+        }
     }
 }
