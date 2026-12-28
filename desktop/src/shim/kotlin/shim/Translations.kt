@@ -68,7 +68,12 @@ object Tr {
     private val json = Json { ignoreUnknownKeys = true }
     private var appCtx: Context? = null
 
+    // The table twice over: once as Compose state, so a language chosen in
+    // Settings redraws every label in place, and once as a plain volatile map
+    // for the room's own thread, which writes system chat lines off the UI
+    // thread and must never touch snapshot state to do it.
     private var table by mutableStateOf<Map<String, String>>(emptyMap())
+    @Volatile private var plainTable: Map<String, String> = emptyMap()
     var language by mutableStateOf("en")
         private set
 
@@ -89,12 +94,14 @@ object Tr {
         if (persist) {
             appCtx?.getSharedPreferences(PREFS_NAME, 0)?.edit()?.putString(KEY_LANG, resolved)?.apply()
         }
-        table = if (resolved == "en") emptyMap() else loadFromResources(resolved)
+        val loaded = if (resolved == "en") emptyMap() else loadFromResources(resolved)
+        table = loaded
+        plainTable = loaded
         language = resolved
     }
 
     fun t(english: String): String {
-        val map = table
+        val map = plainTable
         return if (map.isEmpty()) english else map[english] ?: english
     }
 

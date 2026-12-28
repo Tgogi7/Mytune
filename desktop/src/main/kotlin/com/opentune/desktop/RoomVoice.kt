@@ -6,7 +6,6 @@ import java.io.File
 import java.nio.ShortBuffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.sound.sampled.AudioFormat
 import javax.sound.sampled.AudioSystem
@@ -85,14 +84,33 @@ private class SpeechGate(private val hangFrames: Int = 10) {
  */
 private val ASC = byteArrayOf(0x14, 0x08)
 
-/** An ADTS frame around [au]: the raw access unit with a header the grabber can read. */
-private fun adts(au: ByteArray): ByteArray {
+/**
+ * The AAC codec's own setup (AudioSpecificConfig) as the ADTS header's fields: the profile,
+ * the rate's index and the channels, read out of [cfg] (the phone's encoder says it, and it
+ * isn't always the LC/16k/mono this room's own voices use); null keeps the defaults.
+ */
+private class AdtsProfile(val aot: Int, val freqIndex: Int, val channels: Int)
+
+private fun profileOf(cfg: ByteArray?): AdtsProfile? {
+    if (cfg == null || cfg.size < 2) return null
+    val aot = ((cfg[0].toInt() and 0xFF) shr 3) and 0x1F
+    val freqIndex = (((cfg[0].toInt() and 0xFF) and 0x07) shl 1) or ((cfg[1].toInt() and 0xFF) shr 7 and 0x01)
+    val channels = (cfg[1].toInt() and 0xFF) shr 3 and 0x07
+    return if (freqIndex in 0..12 && channels in 1..2 && aot in 1..5) AdtsProfile(aot, freqIndex, channels) else null
+}
+
+/** An ADTS frame around [au]: the raw access unit with a header the grabber can read, saying
+ * what [p] (or the room's own defaults) says the audio is. */
+private fun adts(au: ByteArray, p: AdtsProfile? = null): ByteArray {
+    val aot = p?.aot ?: 2
+    val freqIndex = p?.freqIndex ?: 8
+    val channels = p?.channels ?: 1
     val len = au.size + 7
     val out = ByteArray(au.size + 7)
     out[0] = 0xFF.toByte()
     out[1] = 0xF1.toByte() // no CRC
-    out[2] = (((1 and 0x03) shl 6) or ((8 and 0x0F) shl 2) or ((1 shr 2) and 0x01)).toByte() // AAC-LC, 16 kHz, 1 channel
-    out[3] = (((1 and 0x03) shl 6) or ((len shr 11) and 0x03)).toByte()
+    out[2] = (((aot - 1 and 0x03) shl 6) or ((freqIndex and 0x0F) shl 2) or ((channels shr 2) and 0x01)).toByte()
+    out[3] = (((channels and 0x03) shl 6) or ((len shr 11) and 0x03)).toByte()
     out[4] = ((len shr 3) and 0xFF).toByte()
     out[5] = (((len and 0x07) shl 5) or 0x1F).toByte()
     out[6] = 0xC0.toByte()
@@ -102,10 +120,10 @@ private fun adts(au: ByteArray): ByteArray {
 
 /** One voice piece as a file the grabber can read, so a stream never has to wait on itself. */
 private fun tempAdts(cfg: ByteArray?, frames: List<ByteArray>): File {
-    val c = cfg ?: ASC
+    val p = profileOf(cfg)
     val f = File.createTempFile("voice", ".aac", java.io.File(System.getProperty("java.io.tmpdir")))
     f.deleteOnExit()
-    f.outputStream().use { out -> frames.forEach { out.write(adts(it)) } }
+    f.outputStream().use { out -> frames.forEach { out.write(adts(it, p)) } }
     return f
 }
 
@@ -343,6 +361,9 @@ class DesktopVoicePlayer {
     fun talk(id: String, cfg: ByteArray?, frames: List<ByteArray>, done: Boolean) {
         val track = talk.computeIfAbsent(id) { Track("talk-$id") }
         if (track.closed.get()) return
+        if (track.fed.compareAndSet(false, true)) {
+            com.opentune.data.together.JamLog.event("voice", "talk from ${id.substringBefore('/')} is being heard")
+        }
         track.enqueue(cfg, frames)
         if (done) {
             talk.remove(id)
@@ -395,6 +416,7 @@ class DesktopVoicePlayer {
      */
     private inner class Track(val key: String) {
         val closed = AtomicBoolean(false)
+        val fed = AtomicBoolean(false)
         var onEnd: (() -> Unit)? = null
         private val pieces = LinkedBlockingQueue<Piece?>()
 
@@ -416,7 +438,11 @@ class DesktopVoicePlayer {
             thread(name = "voice-$key") {
                 try {
                     while (!closed.get()) {
-                        val piece = pieces.poll(3, TimeUnit.SECONDS) ?: break
+                        // No timeout here: talk waits between words, and a
+                        // listener who timed out between pieces would never
+                        // hear the next one — the queue's own end (the null)
+                        // is the only thing that ends a track.
+                        val piece = pieces.take() ?: break
                         if (piece == null) break
                         playPiece(piece)
                     }
@@ -427,38 +453,54 @@ class DesktopVoicePlayer {
         }
 
         private fun playPiece(piece: Piece) {
-            runCatching {
-                val file = tempAdts(piece.cfg, piece.frames)
+            val file = try {
+                tempAdts(piece.cfg, piece.frames)
+            } catch (e: Exception) {
+                com.opentune.data.together.JamLog.event("voice", "a piece of talk couldn't be prepared: ${e.javaClass.simpleName}")
+                return
+            }
+            try {
+                val grabber = FFmpegFrameGrabber(file)
                 try {
-                    val grabber = FFmpegFrameGrabber(file)
                     grabber.start()
-                    val format = AudioFormat(RATE.toFloat(), 16, 1, true, false)
-                    val line = AudioSystem.getSourceDataLine(format)
-                    line.open(format)
-                    line.start()
-                    try {
-                        while (!closed.get()) {
-                            val frame = grabber.grab() ?: break
-                            val samples = frame.samples as? ShortBuffer ?: continue
-                            samples.rewind()
-                            val pcm = ByteArray(samples.remaining() * 2)
-                            var o = 0
-                            while (samples.hasRemaining()) {
-                                val s = (samples.get().toFloat() * volume).coerceIn(-32768f, 32767f).toInt()
-                                pcm[o++] = (s and 0xFF).toByte()
-                                pcm[o++] = ((s shr 8) and 0xFF).toByte()
-                            }
-                            line.write(pcm, 0, o)
+                } catch (e: Exception) {
+                    com.opentune.data.together.JamLog.event("voice", "a piece of talk wouldn't decode: ${e.javaClass.simpleName}${e.message?.let { m -> " — ${m.take(100)}" } ?: ""}")
+                    return
+                }
+                val format = AudioFormat(RATE.toFloat(), 16, 1, true, false)
+                val line: SourceDataLine = try {
+                    val l = AudioSystem.getSourceDataLine(format)
+                    l.open(format)
+                    l.start()
+                    l
+                } catch (e: Exception) {
+                    com.opentune.data.together.JamLog.event("voice", "the room's voice had no line to play through: ${e.javaClass.simpleName}${e.message?.let { m -> " — ${m.take(100)}" } ?: ""}")
+                    runCatching { grabber.stop() }
+                    runCatching { grabber.release() }
+                    return
+                }
+                try {
+                    while (!closed.get()) {
+                        val frame = grabber.grab() ?: break
+                        val samples = frame.samples as? ShortBuffer ?: continue
+                        samples.rewind()
+                        val pcm = ByteArray(samples.remaining() * 2)
+                        var o = 0
+                        while (samples.hasRemaining()) {
+                            val s = (samples.get().toFloat() * volume).coerceIn(-32768f, 32767f).toInt()
+                            pcm[o++] = (s and 0xFF).toByte()
+                            pcm[o++] = ((s shr 8) and 0xFF).toByte()
                         }
-                    } finally {
-                        runCatching { line.stop() }
-                        runCatching { line.close() }
-                        runCatching { grabber.stop() }
-                        runCatching { grabber.release() }
+                        line.write(pcm, 0, o)
                     }
                 } finally {
-                    runCatching { file.delete() }
+                    runCatching { line.stop() }
+                    runCatching { line.close() }
+                    runCatching { grabber.stop() }
+                    runCatching { grabber.release() }
                 }
+            } finally {
+                runCatching { file.delete() }
             }
         }
     }

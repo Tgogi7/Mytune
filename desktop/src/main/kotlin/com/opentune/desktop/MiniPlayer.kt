@@ -755,6 +755,7 @@ private fun MiniSearchPanel(
                     modifier = Modifier
                         .fillMaxWidth()
                         .focusRequester(focusRequester)
+                        .onFocusChanged { Shortcuts.field(it.isFocused) }
                         .onPreviewKeyEvent { ev ->
                             if (ev.type == KeyEventType.KeyDown && ev.key == Key.Enter) {
                                 submitFirst()

@@ -44,6 +44,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
@@ -524,7 +525,7 @@ private fun ChromeSearchField(
                 cursorBrush = SolidColor(ink),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = { onSearch() }),
-                modifier = Modifier.fillMaxWidth().focusRequester(focus).onFocusChanged { focused = it.isFocused }
+                modifier = Modifier.fillMaxWidth().focusRequester(focus).onFocusChanged { focused = it.isFocused; Shortcuts.field(it.isFocused) }
                     .semantics { contentDescription = "Search" }
                     .onPreviewKeyEvent { e ->
                         if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
@@ -1112,6 +1113,18 @@ private val SWITCH_WEIGHTS = listOf(1.3f, 0.85f, 1f)
  */
 @Composable
 private fun UpNextPanel(queue: List<Song>, index: Int) {
+    // Following a room, Up next is the room's own queue — what everyone sees,
+    // with each song's tag of who put it there — not this listener's copy of
+    // it: the two were the same until they weren't, and then the panel and the
+    // room disagreed about what plays next. It only reads here (moving and
+    // removing are the room's own, its host places them); the host's queue IS
+    // the room's, so the host reads on below as ever.
+    val room by com.opentune.data.together.Together.room.collectAsState()
+    val rm = room
+    if (rm != null && rm.following && rm.phase == com.opentune.data.together.Together.Phase.Live) {
+        RoomUpNext(rm)
+        return
+    }
     val playback by AppSettings.playback.collectAsState()
     val key = keyColour()
     val upcoming = remember(queue, index) { (index + 1..queue.lastIndex).toList() }
@@ -1202,6 +1215,69 @@ private fun UpNextPanel(queue: List<Song>, index: Int) {
 internal fun playedIndices(index: Int, size: Int): List<Int> = (minOf(index, size) - 1 downTo 0).toList()
 
 private val UP_NEXT_ROW = 55.dp
+
+/**
+ * Up next for a room this listener follows: the room's own queue, every song with who put
+ * it there on a chip of their colour — the same queue everyone in the room sees, so what
+ * this panel says and what plays next can never disagree (see [UpNextPanel]). The host
+ * alone moves songs and takes them out; a guest following only reads, and says so.
+ */
+@Composable
+private fun RoomUpNext(r: com.opentune.data.together.Together.Room) {
+    val key = keyColour()
+    Column(Modifier.fillMaxSize()) {
+        Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                if (r.queue.size == 1) "1 song coming in ${r.hostName ?: "the host"}'s room" else "${r.queue.size} songs coming in ${r.hostName ?: "the host"}'s room",
+                maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = Type.subhead, modifier = Modifier.weight(1f),
+            )
+            Box(Modifier.size(8.dp).clip(CircleShape).background(key))
+        }
+        if (r.queue.isEmpty()) {
+            Column(
+                Modifier.fillMaxSize().padding(horizontal = 24.dp).padding(bottom = 80.dp),
+                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center,
+            ) {
+                Box(Modifier.padding(bottom = 14.dp).size(56.dp).clip(CircleShape).background(key.copy(alpha = 0.14f)), contentAlignment = Alignment.Center) {
+                    Icon(Glyph.People, null, tint = key, modifier = Modifier.size(26.dp))
+                }
+                Text("The room's queue is empty", style = Type.headline)
+                Text(
+                    "Whoever is let to control it can add songs from any song's menu; the host's own picks say so beside them.",
+                    style = Type.callout, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center, modifier = Modifier.padding(top = 6.dp),
+                )
+            }
+            return@Column
+        }
+        androidx.compose.foundation.lazy.LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 8.dp, end = 8.dp, bottom = 40.dp)) {
+            itemsIndexed(r.queue, key = { _, t -> t.id }) { _, t ->
+                Row(
+                    Modifier.fillMaxWidth().height(UP_NEXT_ROW).padding(horizontal = 12.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(Modifier.size(40.dp).clip(RoundedCornerShape(6.dp)).background(MaterialTheme.colorScheme.surfaceContainerHighest)) {
+                        CoverFill(t.thumb, Modifier.fillMaxSize())
+                    }
+                    Column(Modifier.weight(1f).padding(start = 10.dp)) {
+                        Text(t.title, style = Type.bodyEmph, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(t.artist, style = Type.callout, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (!t.by.isNullOrBlank()) {
+                                Spacer(Modifier.width(6.dp))
+                                Box(Modifier.clip(CircleShape).background(avatarColour(t.by)).padding(horizontal = 6.dp, vertical = 1.dp)) {
+                                    Text(t.by, style = Type.caption, color = Color(0xFF0B0B10), maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                    if (t.length != null) Text(t.length, style = Type.callout, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+    }
+}
 
 @Composable
 private fun UpNextRow(song: Song, at: Int, modifier: Modifier, lifted: Boolean) {

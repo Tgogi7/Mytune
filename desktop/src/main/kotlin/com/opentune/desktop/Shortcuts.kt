@@ -69,6 +69,19 @@ internal object Shortcuts {
     private val _searchFocus = MutableStateFlow(0)
     val searchFocus: StateFlow<Int> = _searchFocus.asStateFlow()
 
+    /**
+     * How many text fields are focused right now (see [field]): the window's keys are theirs
+     * while someone is typing, so writing "hello" in the chat never skips a song and the
+     * space bar never pauses one. Set by every text field's focus (PageSearchField, the
+     * sidebar's search, Settings' fields).
+     */
+    @Volatile private var fieldsFocused = 0
+
+    /** A text field took the focus ([on] to say it lost it again) — see [fieldsFocused]. */
+    fun field(on: Boolean) {
+        synchronized(this) { fieldsFocused = (fieldsFocused + if (on) 1 else -1).coerceAtLeast(0) }
+    }
+
     /** The keys and what they do, for the help dialog. */
     val help: List<Pair<String, String>> by lazy {
         val mod = if (DesktopWindow.isMac) "⌘" else "Ctrl"
@@ -101,6 +114,10 @@ internal object Shortcuts {
     /** Handles [e] when it's one of the shortcuts; true when it was. */
     fun handle(e: KeyEvent): Boolean {
         if (e.type != KeyEventType.KeyDown) return false
+        // While someone writes in a field of this window — the chat's box, a search,
+        // Settings — the keyboard belongs to the writing: nothing the window does
+        // for a key (L, M, space…) happens until the field lets it go.
+        if (fieldsFocused > 0) return false
         val mod = if (DesktopWindow.isMac) e.isMetaPressed else e.isCtrlPressed
         val plain = !e.isCtrlPressed && !e.isMetaPressed && !e.isAltPressed
         val alt = e.isAltPressed && !e.isCtrlPressed && !e.isMetaPressed

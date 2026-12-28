@@ -81,11 +81,13 @@ import com.opentune.data.settings.TextWeight
 import com.opentune.data.settings.ThemeMode
 import com.opentune.data.subsonic.Subsonic
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.swing.Swing
 
 /** The groups of settings, down the list at the left (or across the top on a narrow window). */
 private enum class Group(val label: String, val colour: Color) {
     LOOK("Appearance", Color(0xFF8E5BD8)),
     PLAYBACK("Playback", Color(0xFF2FA84F)),
+    LISTEN("Listen together", Color(0xFF00A3C4)),
     SOURCES("Audio sources", Color(0xFFE5483A)),
     SOUND("Equalizer", Color(0xFFF08A24)),
     LYRICS("Lyrics", Color(0xFFD6337A)),
@@ -98,6 +100,7 @@ private enum class Group(val label: String, val colour: Color) {
 private val Group.icon: androidx.compose.ui.graphics.vector.ImageVector get() = when (this) {
     Group.LOOK -> Glyph.Palette
     Group.PLAYBACK -> Glyph.Play
+    Group.LISTEN -> Glyph.People
     Group.SOURCES -> Glyph.AudioLines
     Group.SOUND -> Glyph.Sliders
     Group.LYRICS -> Glyph.Lyrics
@@ -117,6 +120,8 @@ private val Group.keywords: String get() = when (this) {
         "now playing player background player opens tray keep playing window title bar renderer opengl direct3d window material mica acrylic"
     Group.PLAYBACK -> "autoplay queue output device speakers headphones crossfade even out loudness normalization volume level " +
         "bit-perfect lossless exclusive flac speed tempo sleep timer"
+    Group.LISTEN -> "listen together room jam log black box export empty clear chat relay voice call queue host guest code stickers gifs reactions " +
+        "phone computer friend room debug diagnose problem record"
     Group.SOURCES -> "audio sources youtube jiosaavn lossless add-ons addons flac manifest source quality nep tune bridge"
     Group.SOUND -> "equalizer eq preset bands bass treble preamp balance sound"
     Group.LYRICS -> "lyrics word-by-word synced karaoke sources lrclib lrc kugou netease musixmatch better lyrics simpmusic paxsenix youtube captions"
@@ -203,6 +208,7 @@ internal fun SettingsPage(start: String? = null, startQuery: String = "") {
                                         PlaybackSection()
                                         MusicProxySection()
                                     }
+                                    Group.LISTEN -> ListenTogetherSection()
                                     Group.SOURCES -> SourcesSection()
                                     Group.SOUND -> EqualizerSection()
                                     Group.LYRICS -> LyricsSection()
@@ -1033,3 +1039,60 @@ private fun OutputDeviceRow() {
 }
 
 private val SOCIAL_NAMES = mapOf("x" to "X", "instagram" to "Instagram", "youtube" to "YouTube", "telegram" to "Telegram", "reddit" to "Reddit")
+
+/**
+ * The Listen together pane: the jam's own log, the black box that writes down everything
+ * that happens inside a room — what was sent and what came back, which relay carried what,
+ * a message that couldn't be opened — so a problem, even one from hours back, is read back
+ * instead of guessed at (see [com.opentune.data.together.JamLog]).
+ *
+ * Unlike the phone's 400KB, the computer's log has no cap: a whole session's worth is
+ * kept, everything the room did in order. It lives at ~/.opentune/files/jam-log.txt, it
+ * can be handed over as a file here, and it can be emptied.
+ */
+@Composable
+private fun ListenTogetherSection() {
+    var weight by remember { mutableStateOf(com.opentune.data.together.JamLog.weight()) }
+    val scope = rememberCoroutineScope()
+    Section(
+        "The jam's own log",
+        footer = "Everything a room did, as it happened: joining and leaving, chat and voice, the queue's changes, the relays that carried it, and whatever went wrong. Written with no limit on the computer; emptying it can't be undone.",
+    ) {
+        SettingRow(
+            "What happened in the jam",
+            detail = "${(weight / 1024).coerceAtLeast(0)} KB in ${appContext.getFilesDir().absolutePath}${java.io.File.separator}jam-log.txt" +
+                (if (weight <= 0L) " — nothing said yet" else ""),
+            leading = { IconTile(Glyph.People, Color(0xFF00A3C4)) },
+        )
+        SettingRow(
+            "Export the log",
+            detail = "The whole of it, as a file to keep or send",
+            leading = { IconTile(Glyph.Download, Color(0xFF2FA84F)) },
+            onClick = {
+                scope.launch(kotlinx.coroutines.Dispatchers.Swing) {
+                    val chooser = javax.swing.JFileChooser()
+                    chooser.selectedFile = java.io.File(System.getProperty("user.home"), "mytune-jam-log.txt")
+                    if (chooser.showSaveDialog(null) == javax.swing.JFileChooser.APPROVE_OPTION) {
+                        val out = chooser.selectedFile
+                        runCatching { out.writeText(com.opentune.data.together.JamLog.text()) }
+                            .onFailure { Notice.show("Couldn't write ${out.name}") }
+                            .onSuccess { Notice.show("The jam's log is in ${out.name}") }
+                    }
+                }
+            },
+            role = Role.Button,
+        ) {
+            Icon(Glyph.ArrowUpRight, "Save as a file", Modifier.size(16.dp), tint = inkTertiary())
+        }
+        SettingRow(
+            "Empty the log",
+            detail = "Forgets everything said so far",
+            leading = { IconTile(Glyph.Delete, Color(0xFFE5483A)) },
+            onClick = {
+                com.opentune.data.together.JamLog.clear()
+                weight = com.opentune.data.together.JamLog.weight()
+            },
+            role = Role.Button,
+        )
+    }
+}

@@ -17,6 +17,14 @@ object JamLog {
     /** Where the log lives, once [init] has been called; null before, and nothing is said. */
     private var file: java.io.File? = null
 
+    /**
+     * How big the log may grow before its oldest half is let go. The phone keeps
+     * its 400KB; the computer sets no limit ([Long.MAX_VALUE] or 0 — a whole
+     * session's worth, so a problem far back can still be read back), which is
+     * the point of the desktop's black box.
+     */
+    @Volatile var capBytes: Long = 400 * 1024
+
     /** The stamp every line is written with, its own clock, readable by a person. */
     private val stamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
 
@@ -38,7 +46,7 @@ object JamLog {
                 // Kept to the last stretch: once it outgrows what's worth
                 // sharing, the oldest half goes. A log no one will open
                 // whole is a log no one will open.
-                if (f.length() > 400 * 1024) {
+                if (capBytes in 1 until Long.MAX_VALUE && f.length() > capBytes) {
                     val lines = f.readLines()
                     java.io.PrintWriter(f).use { p -> lines.drop(lines.size / 2).forEach(p::println) }
                 }

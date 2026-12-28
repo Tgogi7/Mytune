@@ -5,6 +5,115 @@ Todo verificado: el proyecto compila completo (APK debug incluido, con el
 código nativo de core). Abre la carpeta en Android Studio y compila como
 siempre; nada de tu configuración del servidor Debian cambia.
 
+## 0. NUEVO (la ronda de estabilidad del PC: los bugs de la jam, uno a uno)
+
+**PC: el chat ya no se congela ni deja de recibir**
+- La causa de raíz: un solo mensaje que fallaba al abrir o al manejar
+  MATABA el hilo que escucha la sala — y con él todo lo que llega: chat,
+  voz, estados de la cola. Ahora cada mensaje problemático se dice en el
+  log y se salta: la escucha sigue viva pase lo que pase. Un test nuevo
+  (un mensaje envenenado y un receptor de voz que explota) lo deja
+  probado: el chat sigue llegando después de ambos.
+- El buffer de eventos de los relays pasa de 256 a 1024, y si alguna vez
+  se llenara, se dice en el log en vez de perder mensajes en silencio.
+- El bucle de ENVÍO igual: un mensaje que no pueda sellarse ya no termina
+  la cola de salida (antes: "envía pero no recibe" al revés también).
+
+**PC: responder con doble clic, reaccionar con clic derecho (como WhatsApp Web)**
+- Doble clic en la burbuja = responderla. Clic derecho = los seis emojis
+  (elige uno para reaccionar; el mismo otra vez te lo quita) más el botón
+  de responder y la X para cerrar. El menú FLOTA sobre la burbuja sin
+  mover nada: lo que había antes (aparecer al pasar el ratón al lado de
+  la burbuja) empujaba la burbuja, se des-colgaba el hover, volvía a
+  colgarse… las burbujas "girando" a izquierda y derecha sin dejar
+  clicar NADA: era eso. Ya no existe.
+- Los chips de reacciones bajo la burbuja siguen: un clic en el emoji
+  agrega/quita el tuyo.
+- El chat ya no te arrastra al final: solo se baja a lo nuevo si ya
+  estabas al final (o lo nuevo es tuyo). Leer hacia atrás o copiar algo
+  ya no se interrumpe con cada mensaje que llega.
+
+**PC: escribir en el chat ya no salta canciones ni pausa**
+- Mientras el cursor esté en un campo (el del chat, el de búsqueda, el de
+  Ajustes), el teclado es de lo que escribes: L, espacio, M, S y compañía
+  ya no disparan letras-atajos de la ventana. Al salir del campo,
+  vuelven.
+
+**PC: la cola de la jam es TU cola (una sola, no dos)**
+- "Up next" (el panel Q y la página de la cola) muestra AHORA la cola
+  REAL de la sala, la misma que ve todo el mundo, con su etiqueta de
+  quién puso cada canción y su color. Lo que dice el panel y lo que
+  suena a continuación ya no pueden discrepar.
+- La causa de que "parecieran dos colas": con una sala activa, el
+  AutoPlay y la radio rellenaban/reordenaban la cola LOCAL cuando la
+  música se acababa — el PC se quedaba "independiente" del anfitrión.
+  Ahora, dentro de una sala, nada automático toca la cola: ni autoplay,
+  ni la radio, ni el reordenado "inteligente" tras un skip. La cola es
+  de la sala y solo la sala la mueve.
+- Añadir canciones estando en sala (desde el menú de cualquier canción,
+  o "Play next"/"Add to queue" de cualquier lista) va TODO por la sala:
+  llega a la cola del anfitrión, va al FINAL (no se cuela encima de
+  nadie) y con la etiqueta de quién la puso.
+
+**PC: las etiquetas de quién puso la canción, con su color**
+- En la cola de la sala y en "Up next": el nombre sobre su chip de color,
+  como en el teléfono. Y ya se marcan bien TODOS los caminos: las
+  canciones que el anfitrión reproduce de una playlist/álbum suyo
+  también dicen que las puso él.
+
+**PC: la llamada — me escuchan… y ahora también escucho**
+- La causa: el hilo que oye la voz de cada persona TERMINABA tras 3
+  segundos sin un trocito nuevo; a partir de ahí, todo lo que llegó
+  después no sonaba nunca más. Ahora el hilo vive mientras dure el
+  clip: los silencios entre palabras no te dejan sordo.
+- Además el encabezado de audio ya se construye con los datos REALES del
+  códec que trae el teléfono (antes asumía AAC-LC/16k/mono fijo), y
+  cualquier fallo al decodificar o abrir el altavoz se dice en el log
+  en vez de tragarse en silencio.
+
+**PC: los GIFs que llegan se MUEVEN**
+- Los GIFs en las burbujas ahora se decodifican fotograma a fotograma
+  (por el FFmpeg que ya usa la app) y se reproducen en bucle, con su
+  duración propia: lo que te llega se mueve igual que en el teléfono del
+  otro. También valen para WebP animados y vídeos cortos por enlace.
+
+**PC: el LOG de la jam (sin límite, exportable, vaciable)**
+- La caja negra del PC: Ajustes → Listen together. TODO lo que pasa en
+  una sala se escribe con fecha y hora en ~/.opentune/files/jam-log.txt:
+  entrar y salir, qué suena, cada mensaje de chat que entra y sale, las
+  reacciones, la voz, cada cambio de cola y quién lo hizo, qué relay
+  conectó o se cayó y con qué error… y cualquier cosa que falle, con su
+  error exacto.
+- SIN límite de tamaño (el teléfono recorta a 400KB; el PC guarda la
+  sesión entera). Se exporta como archivo (botón Export the log) y se
+  vacía cuando quieras (Empty the log). Cuando algo raro pase en la
+  próxima prueba cruzada: exporta el de cada lado y ahí está la
+  respuesta de qué pasó.
+
+**Android: la cola se arrastra DE VERDAD (fin del "sube una y se acomoda")**
+- La causa: al arrastrar, la lista se re-ordenaba BAJO el dedo en cada
+  fila cruzada y eso mataba el gesto en seco — soltar, volver a tocar,
+  otra fila: 20 toques para 20 puestos. Ahora la fila sigue el dedo hasta
+  donde quieras llevarla (la lista camina sola al llegar a los topes,
+  igual que antes) y al SOLTAR se mueve de una vez los puestos que hayas
+  cruzado. Una sola agarrada = cualquier distancia.
+- La agarradera pasa de 22dp a 44dp de área de toque: se agarra a la
+  primera.
+- Y al soltar, la lista se relee de la sala tal cual está (si el
+  anfitrión cambió algo mientras arrastrabas, se muestra lo real, sin
+  filas repetidas ni desaparecidas).
+
+**Android: los GIFs del fondo ya no "recargan los mismos"**
+- Cuando una página de Tenor ya no trae nada nuevo (o devuelve el mismo
+  token de página), la búsqueda se da por terminada y avisa — en vez de
+  pedir la misma página para siempre y parecer que "recarga" siempre lo
+  mismo. Lo mismo en el PC, que tenía el mismo bucle.
+
+**Verificado aquí**
+- :desktop:compileKotlin sin errores; los tests del escritorio en verde,
+  incluido el nuevo test de mensajes envenenados; :app:compileDebugKotlin
+  también compila con estos cambios.
+
 ## 0a. NUEVO (la ronda del escritorio: Mytune para Windows)
 
 **El repo ahora es el monorepo completo del oficial**
@@ -493,7 +602,8 @@ inglés, como siempre.
 - Radio: `AppSettings.kt` (RadioMode), `Autoplay.kt`, `QueueEngine.kt`,
   `PlaybackService.kt`, `PlayerConnection.kt`, `PlayerViewModel.kt`,
   `SettingsScreen.kt`.
-- Jam: `Messages.kt`, `RoomSession.kt`, `Together.kt`, `Voice.kt`
+- Jam: `Messages.kt`, `RoomSession.kt` (endurecido: ningún mensaje roto
+  mata la escucha; log de sala, cola y voz), `Together.kt`, `Voice.kt`
   (ganancia de micro y volumen de voz), `ConnectionPlayer.kt`, `Core.kt`,
   `AndroidManifest.xml` (core).
 - Nuevos: `Stickers.kt` (pack de stickers + importar carpeta/ruta y
@@ -502,6 +612,23 @@ inglés, como siempre.
   con pantalla apagada), `RoomChatLog.kt` (chat persistente por sala),
   `GifLinks.kt` (resolver enlaces de Tenor/Giphy al GIF real y BUSCAR
   GIFs en Tenor sin API).
+- Ronda de estabilidad (PC+Android): `Nostr.kt`/RelayPool (buffer 1024,
+  log de relays y caídas), `JamLog.kt` (cap configurable: el PC sin
+  límite), `desktop/…/ListenTogether.kt` (doble clic responde, clic
+  derecho reacciona, chips de quién puso la canción), `desktop/…/
+  RoomVoice.kt` (el hilo de voz ya no muere a los 3 s, ADTS del códec
+  real, todo se loguea), `desktop/…/AnimatedGif.kt` (NUEVO: GIFs animados
+  fotograma a fotograma), `desktop/…/Player.kt` (autoplay/radio/steer
+  respetan la sala; lo que el anfitrión reproduce dice su nombre),
+  `desktop/…/Chrome.kt` + `SongMenu.kt` (Up next y la página de cola =
+  la cola de la sala; los menús de canciones van por la sala),
+  `desktop/…/Shortcuts.kt` + los campos de texto (el teclado no pelea
+  con escribir), `desktop/…/SettingsPage.kt` (Ajustes → Listen together:
+  exportar y vaciar el log), `desktop/shim/Together.kt` (log sin límite
+  + log de voz), `desktop/shim/Translations.kt` (traducciones legibles
+  desde el hilo de la sala), `app/…/TogetherScreen.kt` (arrastre de cola
+  de una sola agarrada; GIFs al fondo sin repetir), y el test nuevo
+  `desktop/src/test/…/TogetherTest.kt` (mensajes envenenados).
 - UI: `TogetherScreen.kt` (cola de sala en cajón lateral con riel, chat
   arriba, hoja de stickers con pestañas y búsqueda de GIFs, campo del
   teclado con imágenes por los dos caminos, volúmenes de voz, GIFs con

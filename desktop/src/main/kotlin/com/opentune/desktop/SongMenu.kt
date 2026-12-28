@@ -15,6 +15,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -129,24 +131,45 @@ internal fun songActions(song: Song, queueIndex: Int? = null, onAddToPlaylist: (
     val isLiked = song.videoId in liked
     val youTube = isYouTubeId(song.videoId)
     val room by com.opentune.data.together.Together.room.collectAsState()
+    val rm = room
+    // A room on: its queue takes every add, so what lands in it says who put it
+    // there (the phone's own tags) — a guest's pick is the host's to place, and
+    // the host's own pick says the host. Playing next does the same, one place
+    // ahead, rather than into a queue of one listener's own the room never sees.
+    val inRoom = rm != null && rm.phase == com.opentune.data.together.Together.Phase.Live
     return buildList {
-        // In a room: the song goes to the room's queue, for everyone.
-        if (room != null && queueIndex == null) add(SongAction("Add to the room's queue", Glyph.People) {
-            if (com.opentune.data.together.Together.suggest(song)) Notice.show("Added to the room")
-        })
         if (queueIndex == null) {
-            add(SongAction("Play next", Glyph.PlayList) { Player.playNext(listOf(song)); Notice.show("Playing next") })
-            add(SongAction("Add to queue", Glyph.Queue) { Player.addToQueue(listOf(song)); Notice.show("Added to queue") })
+            if (inRoom) {
+                add(SongAction("Add to the room's queue", Glyph.People) {
+                    if (com.opentune.data.together.Together.suggest(song)) Notice.show("Added to the room")
+                })
+                add(SongAction("Play next in the room", Glyph.PlayList) {
+                    if (com.opentune.data.together.Together.suggestNext(song)) Notice.show("Playing next in the room")
+                })
+            } else {
+                add(SongAction("Play next", Glyph.PlayList) { Player.playNext(listOf(song)); Notice.show("Playing next") })
+                add(SongAction("Add to queue", Glyph.Queue) { Player.addToQueue(listOf(song)); Notice.show("Added to queue") })
+            }
         } else if (queueIndex != index) {
-            add(SongAction("Play", Glyph.Play) { Player.playAt(queueIndex) })
-            if (queueIndex != index + 1) add(SongAction("Play next", Glyph.PlayList) {
-                Player.move(queueIndex, if (queueIndex < index) index else index + 1)
-            })
-            if (queueIndex > 0) add(SongAction("Move up", Glyph.ArrowUp) { Player.move(queueIndex, queueIndex - 1) })
-            if (queueIndex < queue.lastIndex) add(SongAction("Move down", Glyph.ArrowDown) { Player.move(queueIndex, queueIndex + 1) })
-            add(SongAction("Remove from queue", Glyph.Close) { Player.removeAt(queueIndex) })
+            if (inRoom && rm?.following == true) {
+                // Following a room: the queue belongs to it; moving and taking
+                // out are the room's own (its host places them for everyone).
+                add(SongAction("Remove from the room's queue", Glyph.Close) {
+                    com.opentune.data.together.Together.room.value?.queue?.getOrNull(queueIndex - index - 1)?.let {
+                        com.opentune.data.together.Together.removeSong(it)
+                    }
+                })
+            } else {
+                add(SongAction("Play", Glyph.Play) { Player.playAt(queueIndex) })
+                if (queueIndex != index + 1) add(SongAction("Play next", Glyph.PlayList) {
+                    Player.move(queueIndex, if (queueIndex < index) index else index + 1)
+                })
+                if (queueIndex > 0) add(SongAction("Move up", Glyph.ArrowUp) { Player.move(queueIndex, queueIndex - 1) })
+                if (queueIndex < queue.lastIndex) add(SongAction("Move down", Glyph.ArrowDown) { Player.move(queueIndex, queueIndex + 1) })
+                add(SongAction("Remove from queue", Glyph.Close) { Player.removeAt(queueIndex) })
+            }
         }
-        if (youTube) add(SongAction("Start radio", Glyph.Radio, 0) { Player.startRadio(song); Notice.show("Radio from ${song.title}") })
+        if (youTube && !inRoom) add(SongAction("Start radio", Glyph.Radio, 0) { Player.startRadio(song); Notice.show("Radio from ${song.title}") })
         add(
             if (isLiked) SongAction("Remove from Liked songs", Glyph.HeartFilled, 1) { Library.setLiked(song, false) }
             else SongAction("Like", Glyph.Heart, 1) { Library.setLiked(song, true) },
@@ -330,6 +353,49 @@ internal fun QueueList(queue: List<Song>, index: Int, header: Boolean = true) {
 /** The Up next page: the queue at the width of a page. */
 @Composable
 internal fun QueuePage(queue: List<Song>, index: Int) {
+    // Following a room, the page shows the room's own queue — the same one the
+    // room's page and the side panel show, with each song's who-put-it-there
+    // tag — so everywhere that says "what plays next" says the same thing (see
+    // [UpNextPanel]).
+    val room by com.opentune.data.together.Together.room.collectAsState()
+    val rm = room
+    if (rm != null && rm.following && rm.phase == com.opentune.data.together.Together.Phase.Live) {
+        Column(Modifier.fillMaxSize().padding(top = LocalPageTop.current)) {
+            Text("Up next", style = Type.title1, color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.padding(horizontal = GUTTER).padding(top = 26.dp))
+            Text(
+                "The room's own queue, as everyone in it sees it. Only ${rm.hostName ?: "the host"} and those let to control it can change the order.",
+                style = Type.callout, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = GUTTER, vertical = 6.dp),
+            )
+            Box(Modifier.padding(horizontal = GUTTER - 16.dp).widthIn(max = 960.dp).fillMaxSize()) {
+                Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
+                    rm.queue.forEachIndexed { n, t ->
+                        Row(
+                            Modifier.fillMaxWidth().height(55.dp).padding(horizontal = 12.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(Modifier.size(40.dp).clip(RoundedCornerShape(6.dp)).background(MaterialTheme.colorScheme.surfaceContainerHighest)) {
+                                CoverFill(t.thumb, Modifier.fillMaxSize())
+                            }
+                            Column(Modifier.weight(1f).padding(start = 10.dp)) {
+                                Text(t.title, style = Type.bodyEmph, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(t.artist, style = Type.callout, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (!t.by.isNullOrBlank()) {
+                                        Spacer(Modifier.width(6.dp))
+                                        Box(Modifier.clip(CircleShape).background(avatarColour(t.by)).padding(horizontal = 6.dp, vertical = 1.dp)) {
+                                            Text(t.by, style = Type.caption, color = androidx.compose.ui.graphics.Color(0xFF0B0B10), maxLines = 1)
+                                        }
+                                    }
+                                }
+                            }
+                            if (t.length != null) Text(t.length, style = Type.callout, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
     Column(Modifier.fillMaxSize().padding(top = LocalPageTop.current)) {
         if (queue.isEmpty()) {
             Message("The queue is empty", "Play something, or add songs to the queue from any song's menu.", icon = Glyph.Queue)
@@ -346,11 +412,24 @@ internal fun QueuePage(queue: List<Song>, index: Int) {
 @Composable
 internal fun ListMoreButton(songs: List<Song>, link: String?, size: androidx.compose.ui.unit.Dp = 36.dp, more: (@Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit)? = null) {
     var open by remember { mutableStateOf(false) }
+    val room by com.opentune.data.together.Together.room.collectAsState()
+    val rm = room
+    // A room on: the list goes to its queue, song by song, each saying who put
+    // it there (see [songActions]); no listener's own queue fills behind it.
+    val inRoom = rm != null && rm.phase == com.opentune.data.together.Together.Phase.Live
     Box {
         PageRoundButton(Glyph.More, "More options", size = size, iconSize = 16.dp, enabled = songs.isNotEmpty() || link != null || more != null) { open = true }
         if (open) WebMenu(MenuAnchor.BelowEnd, onDismiss = { open = false }, label = "More options") {
-            WebMenuItem("Play next", Glyph.PlayList, enabled = songs.isNotEmpty()) { Player.playNext(songs); Notice.show("Playing next") }
-            WebMenuItem("Add to queue", Glyph.Queue, enabled = songs.isNotEmpty()) { Player.addToQueue(songs); Notice.show("Added to queue") }
+            WebMenuItem("Play next", Glyph.PlayList, enabled = songs.isNotEmpty()) {
+                if (inRoom) songs.forEach { com.opentune.data.together.Together.suggestNext(it) }
+                else Player.playNext(songs)
+                Notice.show(if (inRoom) "Playing next in the room" else "Playing next")
+            }
+            WebMenuItem("Add to queue", Glyph.Queue, enabled = songs.isNotEmpty()) {
+                if (inRoom) songs.forEach { com.opentune.data.together.Together.suggest(it) }
+                else Player.addToQueue(songs)
+                Notice.show(if (inRoom) "Added to the room" else "Added to queue")
+            }
             if (link != null) {
                 WebMenuSeparator()
                 WebMenuItem("Copy link", Glyph.Link) { copyText(link); Notice.show("Link copied") }

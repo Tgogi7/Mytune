@@ -158,6 +158,12 @@ object Together {
         GifLinks.loadOwnHost(context)
         Stickers.init(context)
         JamLog.init(context)
+        // The computer's black box has no cap: the phone keeps its last 400KB,
+        // a desktop session keeps everything, so a problem from hours back can
+        // still be read (exported and emptied from Settings, the Listen
+        // together pane).
+        JamLog.capBytes = 0L
+        JamLog.event("room", "NepTune started on the desktop")
         _picksPlayNow.value = prefs?.getBoolean("picks_play_now", false) ?: false
         _talkMuted.value = prefs?.getBoolean("talk_muted", false) ?: false
         _talkVolume.value = prefs?.getFloat("talk_volume", 1f) ?: 1f
@@ -358,6 +364,7 @@ object Together {
     fun startVoice(live: Boolean): Boolean {
         val s = session ?: return false
         if (recorder?.isRecording == true) return false
+        JamLog.event("voice", if (live) "talk started" else "a voice note started")
         val id = java.util.UUID.randomUUID().toString().take(12)
         var seq = 0
         var all = mutableListOf<ByteArray>()
@@ -371,7 +378,7 @@ object Together {
                 if (last) { _recording.value = null; if (live) _speaking.value = false }
             }
         }
-        if (!r.start()) { notice("Couldn't use the microphone"); return false }
+        if (!r.start()) { notice("Couldn't use the microphone"); JamLog.event("voice", "the microphone wouldn't open: ${if (live) "talk" else "a voice note"} failed to start"); return false }
         recorder = r
         _recording.value = live
         if (live) _speaking.value = true
@@ -380,6 +387,7 @@ object Together {
 
     fun stopVoice() {
         if (_inCall.value) return
+        if (recorder?.isRecording == true) JamLog.event("voice", "the voice note is being sent")
         recorder?.stop()
         recorder = null
     }
@@ -417,9 +425,10 @@ object Together {
             if (last) { id = newClipId(); seq = 0 }
             main.launch { s.sendVoice(clip, n, cfg, frames, ms, last, live = true, allFrames = emptyList(), allCfg = null) }
         }
-        if (!r.start()) { notice("Couldn't use the microphone"); return false }
+        if (!r.start()) { notice("Couldn't use the microphone"); JamLog.event("voice", "the microphone wouldn't open: the call failed to start"); return false }
         recorder = r
         _inCall.value = true
+        JamLog.event("voice", "joined the room's call")
         return true
     }
 
@@ -432,6 +441,7 @@ object Together {
         if (!_inCall.value) return
         _inCall.value = false
         _speaking.value = false
+        JamLog.event("voice", "left the room's call")
         recorder?.stop()
         recorder = null
     }

@@ -1898,21 +1898,18 @@ private fun QueueInPanel(
     LaunchedEffect(r.queue) {
         if (dragging == null) { order.clear(); order.addAll(r.queue.indices) }
     }
-    fun stepThrough(idx: Int) {
-        val at = order.indexOf(idx)
-        if (at < 0 || rowPx <= 0f) return
-        val steps = (dragY / rowPx).roundToInt()
-        val target = (at + steps).coerceIn(0, order.lastIndex)
-        if (target != at) {
-            order.add(target, order.removeAt(at))
-            dragY -= (target - at) * rowPx
-        }
+    LaunchedEffect(dragging) {
+        // Dropped (or a drag that never lifted a finger): the order goes back
+        // to the room's own, so whatever the room did while the row was held
+        // shows as it stands now.
+        if (dragging == null) { order.clear(); order.addAll(r.queue.indices) }
     }
     // The carry: while a row is held against the top or the bottom of the
     // panel's scroll, the scroll walks that way — the row held still under
     // the finger while the list slides beneath it, so a song is carried any
-    // distance in one go, and the order keeps being made as it goes (see
-    // [stepThrough]).
+    // distance in one go, and the drag itself goes on undisturbed (the row
+    // is never re-laid while it's held: re-ordering under the finger was what
+    // ended the carry a row at a time, the drag dying with every step).
     val density = androidx.compose.ui.platform.LocalDensity.current
     LaunchedEffect(dragging) {
         val idx = dragging ?: return@LaunchedEffect
@@ -1932,7 +1929,6 @@ private fun QueueInPanel(
                 // The list slid; the row stays where the finger holds it, so
                 // what it slid by becomes part of the carry.
                 dragY += walked
-                stepThrough(idx)
             }
         }
     }
@@ -1944,12 +1940,22 @@ private fun QueueInPanel(
             onHold = { dragging = idx; carriedY.floatValue = Float.NaN; onCarrying(true) },
             onRowHeight = { rowPx = it },
             onRowY = { y -> carriedY.floatValue = y },
-            onDrag = { dy -> dragY += dy; stepThrough(idx) },
+            onDrag = { dy -> dragY += dy },
             onDrop = {
-                val to = order.indexOf(idx)
-                if (to != idx) Together.moveSong(idx, to)
+                // Where the row lands, by whole rows carried: one word to the
+                // room (the host places it for everyone), the order read back
+                // from the room as it stands now.
+                if (rowPx > 0f) {
+                    val steps = (dragY / rowPx).roundToInt()
+                    val at = order.indexOf(idx)
+                    if (at >= 0) {
+                        val to = (at + steps).coerceIn(0, order.lastIndex)
+                        if (to != at) Together.moveSong(idx, to)
+                    }
+                }
                 dragging = null
                 dragY = 0f
+                order.clear(); order.addAll(r.queue.indices)
                 onCarrying(false)
             },
         )
@@ -2185,8 +2191,11 @@ private fun QueueRowRoom(
         if (canEdit) {
             // The handle, then the number: which song it is stays said (the
             // number was always good), and the handle beside it carries it.
+            // The touch target is a whole 44dp — the 22dp dot alone was a hard
+            // thing to land a finger on, and half the "it won't drag" was only
+            // the miss.
             Box(
-                Modifier.size(22.dp).clip(CircleShape)
+                Modifier.size(44.dp).clip(CircleShape)
                     .pointerInput(t.id) {
                         awaitEachGesture {
                             // The whole carry belongs to the handle alone: the
@@ -2324,14 +2333,20 @@ private fun StickerSheet(onDismiss: () -> Unit) {
         if (searching || !gifMore || query.isBlank()) return
         searching = true
         scope.launch {
+            // The token this page was asked with, before it moves on.
+            val before = gifPos
             val page = GifLinks.searchPage(query, gifPos)
             if (page == null || page.gifs.isEmpty()) gifMore = false
             else {
                 // What this page had that the search hadn't already shown: a
                 // page sometimes carries a picture the last one did too.
+                val fresh = page.gifs.filter { it !in results }
                 gifPos = page.next
-                gifMore = page.next != null
-                results = results + page.gifs.filter { it !in results }
+                results = results + fresh
+                // The search is done when nothing new came, or the token came
+                // back the one it was asked with — asking again would only
+                // reload the same GIFs, which was what deep scrolling saw.
+                gifMore = fresh.isNotEmpty() && page.next != null && page.next != before
             }
             searching = false
         }

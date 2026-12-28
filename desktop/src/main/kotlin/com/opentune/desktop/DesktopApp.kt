@@ -125,6 +125,7 @@ import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import com.opentune.ui.PageMotion
 import com.opentune.ui.components.glass
 import com.opentune.ui.components.pressable
@@ -662,6 +663,7 @@ private fun SearchField(query: String, onQuery: (String) -> Unit, onSearch: () -
                 keyboardActions = KeyboardActions(onSearch = { onSearch() }),
                 modifier = Modifier.fillMaxWidth().focusRequester(focus)
                     .then(androidx.compose.ui.Modifier.chromeLabel("Search"))
+                    .onFocusChanged { Shortcuts.field(it.isFocused) }
                     .onPreviewKeyEvent { e ->
                         if (e.type == androidx.compose.ui.input.key.KeyEventType.KeyDown &&
                             (e.key == androidx.compose.ui.input.key.Key.Enter || e.key == androidx.compose.ui.input.key.Key.NumPadEnter)

@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -25,6 +26,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -57,6 +59,10 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.onPointerEvent
+import androidx.compose.ui.input.pointer.isSecondaryPressed
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -74,6 +80,7 @@ import com.opentune.data.together.Member
 import com.opentune.data.together.RoomCode
 import com.opentune.data.together.Together
 import com.opentune.data.together.Track
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -383,8 +390,10 @@ private fun NowInRoom(r: Together.Room) {
 }
 
 /**
- * The room's queue: what's to come, each with who put it there, dragged into order with the
- * mouse. A guest's drag asks the host, as their song picks do; the room tells everyone.
+ * The room's queue: what's to come, each with who put it there — their name on
+ * a chip of their own colour, as the phone shows it — dragged into order with
+ * the mouse. A guest's drag asks the host, as their song picks do; the room
+ * tells everyone.
  */
 @Composable
 private fun RoomQueue(r: Together.Room) {
@@ -409,12 +418,12 @@ private fun RoomQueue(r: Together.Room) {
                     Box(
                         Modifier
                             .size(32.dp)
-                            .pointerInput(track.id, r.queue.size) {
+                            .pointerInput(track.id) {
                                 detectDragGestures(
                                     onDragEnd = {
                                         val d = drag
                                         if (d != null) {
-                                            val to = (d.first + (d.second / rowPx).toInt()).coerceIn(0, r.queue.size - 1)
+                                            val to = (d.first + (d.second / rowPx).roundToInt()).coerceIn(0, r.queue.size - 1)
                                             if (to != d.first) Together.moveSong(d.first, to)
                                             drag = null
                                         }
@@ -431,10 +440,16 @@ private fun RoomQueue(r: Together.Room) {
                 Box(Modifier.size(36.dp).clip(RoundedCornerShape(4.dp)).background(PageInk.field)) { CoverFill(track.thumb, Modifier.fillMaxSize()) }
                 Column(Modifier.weight(1f).padding(start = 12.dp)) {
                     Text(track.title, style = PageType.small.copy(fontWeight = FontWeight.SemiBold), color = PageInk.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Row {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(track.artist, style = PageType.small, color = PageInk.grey, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         if (!track.by.isNullOrBlank()) {
-                            Text(" · ${track.by}", style = PageType.small, color = PageInk.grey, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Spacer(Modifier.width(7.dp))
+                            Box(
+                                Modifier.clip(CircleShape).background(avatarColour(track.by)).padding(horizontal = 7.dp, vertical = 1.dp)
+                                    .semantics { contentDescription = "Added by ${track.by}" },
+                            ) {
+                                Text(track.by, style = PageType.small.copy(fontSize = 10.sp, fontWeight = FontWeight.SemiBold), color = Color(0xFF0B0B10), maxLines = 1)
+                            }
                         }
                     }
                 }
@@ -586,21 +601,33 @@ private fun Invite(r: Together.Room) {
  * writer's typing is said, so nobody waits on a silent screen. New lines are followed while
  * the end is in sight, and arriving on screen is told, so the sender sees it read.
  */
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 private fun Chat(r: Together.Room, modifier: Modifier) {
     var text by remember { mutableStateOf("") }
     var replyTo by remember { mutableStateOf<Together.ChatLine?>(null) }
     var sheet by remember { mutableStateOf<ChatSheetKind?>(null) }
+    // The line whose reaction menu is open, by its id (a right-click's; see
+    // [ChatLine]) — one menu at a time, closed by picking, by the cross, or by
+    // whatever the room says next.
+    var reactMenu by remember { mutableStateOf<String?>(null) }
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val live = r.phase == Together.Phase.Live
     val recording by Together.recording.collectAsState()
     val inCall by Together.inCall.collectAsState()
     var typingJob by remember { mutableStateOf<Job?>(null) }
+    // Whether the reader sits at the conversation's end (or the newest line is
+    // their own): only then does a line arriving pull the chat down to it, so
+    // reading back — or copying something said — isn't yanked away.
+    val atEnd by androidx.compose.runtime.derivedStateOf {
+        r.chat.lastOrNull()?.mine == true || !list.canScrollForward
+    }
     LaunchedEffect(r.chat.size) {
-        if (r.chat.isNotEmpty()) list.animateScrollToItem(r.chat.lastIndex)
+        if (r.chat.isNotEmpty() && atEnd) list.animateScrollToItem(r.chat.lastIndex)
         if (live) Together.readChatNow()
     }
+    LaunchedEffect(r.chat.size) { if (r.chat.size > 1) reactMenu = null }
     val send = {
         if (live && (text.isNotBlank() || replyTo != null)) {
             Together.say(text.trim().take(2000), reply = replyTo?.let(Together::replyTo))
@@ -620,9 +647,15 @@ private fun Chat(r: Together.Room, modifier: Modifier) {
         Box(Modifier.weight(1f).fillMaxWidth()) {
             if (r.chat.isEmpty()) Text("Say hi — words, a sticker, a GIF or your voice. Everyone in the room sees it.", style = PageType.cardLine, color = PageInk.grey, modifier = Modifier.align(Alignment.Center))
             LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                itemsIndexed(r.chat, key = { i, l -> "$i:${l.at}:${l.id}" }) { i, line ->
+                itemsIndexed(r.chat, key = { _, l -> l.id.ifEmpty { l.at.toString() + ":" + l.text.hashCode() } }) { i, line ->
                     val prev = r.chat.getOrNull(i - 1)
-                    ChatLine(r, line, firstOfRun = prev == null || prev.system || prev.name != line.name || prev.mine != line.mine, onReply = { replyTo = it })
+                    ChatLine(
+                        r, line,
+                        firstOfRun = prev == null || prev.system || prev.name != line.name || prev.mine != line.mine,
+                        replyMenu = reactMenu,
+                        onReplyMenu = { reactMenu = it },
+                        onReply = { replyTo = it },
+                    )
                 }
             }
         }
@@ -707,22 +740,33 @@ private val REACTIONS = listOf("❤️", "😂", "😮", "😢", "🙏", "👍")
 
 /**
  * One line of the chat: a bubble of words, a sticker, a GIF or a voice note, yours on the
- * right; the line it answers quoted inside it; the emoji others set under it; hovering offers
- * the reactions and the reply; your own lines wear their ticks.
+ * right; the line it answers quoted inside it; the emoji others set under it. A double
+ * click on the bubble answers it, as WhatsApp Web does; a right click opens the emoji —
+ * pick one to react (again to take yours off), or the reply arrow beside them. The menu
+ * floats over the bubble without moving anything under it: what hovered there before
+ * pushed the bubble about — hover, unhover, hover again, never a click landing — and this
+ * one changes no layout at all. Your own lines wear their ticks.
  */
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
-private fun ChatLine(r: Together.Room, line: Together.ChatLine, firstOfRun: Boolean, onReply: (Together.ChatLine) -> Unit) {
+private fun ChatLine(
+    r: Together.Room,
+    line: Together.ChatLine,
+    firstOfRun: Boolean,
+    replyMenu: String?,
+    onReplyMenu: (String?) -> Unit,
+    onReply: (Together.ChatLine) -> Unit,
+) {
     if (line.system) {
         Text(line.text, style = PageType.small, color = PageInk.grey, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp))
         return
     }
     val playingClip by Together.playingClip.collectAsState()
-    val hover = remember { MutableInteractionSource() }
-    val hovered by hover.collectIsHoveredAsState()
     val time = remember(line.at) { java.time.Instant.ofEpochMilli(line.at).atZone(java.time.ZoneId.systemDefault()).toLocalTime().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm")) }
     val big = 16.dp
     val small = 4.dp
     val fill = if (line.mine) WebInk.keyFill else quaternaryFill()
+    val shape = RoundedCornerShape(big, big, if (line.mine) small else big, if (line.mine) big else small)
     Column(
         Modifier.fillMaxWidth().padding(top = if (firstOfRun) 6.dp else 0.dp),
         horizontalAlignment = if (line.mine) Alignment.End else Alignment.Start,
@@ -731,75 +775,111 @@ private fun ChatLine(r: Together.Room, line: Together.ChatLine, firstOfRun: Bool
             if (!line.mine) {
                 Box(Modifier.width(36.dp)) { if (firstOfRun) Avatar(line.name, 28.dp) }
             }
-            Column(
-                Modifier.fillMaxWidth(0.86f).wrapContentWidth(if (line.mine) Alignment.End else Alignment.Start)
-                    .clip(RoundedCornerShape(big, big, if (line.mine) small else big, if (line.mine) big else small))
-                    .background(fill).hoverable(hover)
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-            ) {
-                if (!line.mine && firstOfRun) Text(line.name, style = Type.calloutEmph, color = avatarColour(line.name))
-                line.reply?.let { rp ->
-                    Text(
-                        "${rp.name}: ${rp.text}",
-                        style = Type.caption,
-                        color = if (line.mine) Color.White.copy(alpha = 0.8f) else PageInk.grey,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp)
-                            .clip(RoundedCornerShape(6.dp)).background(if (line.mine) Color.White.copy(alpha = 0.14f) else PageInk.field).padding(horizontal = 8.dp, vertical = 4.dp),
-                    )
-                }
-                when {
-                    line.sticker != null -> StickerBubble(line.sticker)
-                    line.gif != null -> GifBubble(line.gif)
-                    line.voice != null -> VoiceNoteBubble(line.voice, playingClip == line.voice.id) { Together.playClip(line.voice) }
-                    else -> Text(line.text, style = Type.body, color = if (line.mine) Color.White else PageInk.text)
-                }
-                // The emoji this line wears, as they arrived: tap one to add yours or take it off.
-                val reactions = r.reactions[line.id].orEmpty()
-                if (reactions.isNotEmpty()) {
-                    Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        reactions.groupBy { it.emoji }.forEach { (emoji, whose) ->
-                            val mineHere = whose.any { it.mine }
-                            Text(
-                                if (whose.size == 1) emoji else "$emoji ${whose.size}",
-                                style = Type.caption,
-                                color = if (line.mine) Color.White else PageInk.text,
-                                modifier = Modifier.clip(CircleShape)
-                                    .background(if (mineHere) (if (line.mine) Color.White.copy(alpha = 0.25f) else keyColour().copy(alpha = 0.22f)) else PageInk.field)
-                                    .clickable(enabled = line.id.isNotEmpty()) { Together.react(line.id, emoji) }
-                                    .padding(horizontal = 7.dp, vertical = 2.dp),
-                            )
+            Box {
+                Column(
+                    Modifier
+                        .onPointerEvent(PointerEventType.Press) { e ->
+                            // The right click opens the reactions, as asked; the left
+                            // click stays a click.
+                            if (e.buttons.isSecondaryPressed) {
+                                onReplyMenu(if (replyMenu == line.id) null else line.id)
+                                e.changes.forEach { it.consume() }
+                            }
                         }
-                    }
-                }
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.align(Alignment.End).padding(top = 2.dp)) {
-                    Text(time, style = Type.caption, color = if (line.mine) Color.White.copy(alpha = 0.7f) else PageInk.grey)
-                    if (line.mine && line.id.isNotEmpty()) {
-                        val tick = when {
-                            line.id in r.sendingIds -> "…"
-                            line.id in r.seenIds -> "✓✓"
-                            line.id in r.ackedIds -> "✓✓"
-                            else -> "✓"
+                        .pointerInput(line.id) {
+                            // A double click answers, as WhatsApp Web: it lands on the
+                            // bubble itself, words or picture or note alike.
+                            detectTapGestures(onDoubleTap = { onReply(line) }) {}
                         }
-                        val tickColour = when {
-                            line.id in r.seenIds -> Color.White
-                            line.id in r.ackedIds -> Color.White.copy(alpha = 0.6f)
-                            else -> Color.White.copy(alpha = 0.45f)
-                        }
-                        Text(tick, style = Type.caption.copy(fontWeight = FontWeight.SemiBold), color = tickColour, modifier = Modifier.padding(start = 4.dp))
-                    }
-                }
-            }
-            // A hover's offers: the reactions, and the reply.
-            if (hovered && line.id.isNotEmpty()) {
-                Column(Modifier.padding(start = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    REACTIONS.forEach { emoji ->
+                        .fillMaxWidth(0.86f).wrapContentWidth(if (line.mine) Alignment.End else Alignment.Start)
+                        .clip(shape)
+                        .background(fill)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    if (!line.mine && firstOfRun) Text(line.name, style = Type.calloutEmph, color = avatarColour(line.name))
+                    line.reply?.let { rp ->
                         Text(
-                            emoji, style = Type.callout,
-                            modifier = Modifier.clip(CircleShape).background(PageInk.hover).clickable { Together.react(line.id, emoji) }.padding(5.dp),
+                            "${rp.name}: ${rp.text}",
+                            style = Type.caption,
+                            color = if (line.mine) Color.White.copy(alpha = 0.8f) else PageInk.grey,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp)
+                                .clip(RoundedCornerShape(6.dp)).background(if (line.mine) Color.White.copy(alpha = 0.14f) else PageInk.field).padding(horizontal = 8.dp, vertical = 4.dp),
                         )
                     }
-                    PageIconButton(Glyph.Comments, "Reply", size = 30.dp, iconSize = 15.dp) { onReply(line) }
+                    when {
+                        line.sticker != null -> StickerBubble(line.sticker)
+                        line.gif != null -> GifBubble(line.gif)
+                        line.voice != null -> VoiceNoteBubble(line.voice, playingClip == line.voice.id) { Together.playClip(line.voice) }
+                        else -> Text(line.text, style = Type.body, color = if (line.mine) Color.White else PageInk.text)
+                    }
+                    // The emoji this line wears, as they arrived: tap one to add yours or take it off.
+                    val reactions = r.reactions[line.id].orEmpty()
+                    if (reactions.isNotEmpty()) {
+                        Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            reactions.groupBy { it.emoji }.forEach { (emoji, whose) ->
+                                val mineHere = whose.any { it.mine }
+                                Text(
+                                    if (whose.size == 1) emoji else "$emoji ${whose.size}",
+                                    style = Type.caption,
+                                    color = if (line.mine) Color.White else PageInk.text,
+                                    modifier = Modifier.clip(CircleShape)
+                                        .background(if (mineHere) (if (line.mine) Color.White.copy(alpha = 0.25f) else keyColour().copy(alpha = 0.22f)) else PageInk.field)
+                                        .clickable(enabled = line.id.isNotEmpty()) { Together.react(line.id, emoji) }
+                                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.align(Alignment.End).padding(top = 2.dp)) {
+                        Text(time, style = Type.caption, color = if (line.mine) Color.White.copy(alpha = 0.7f) else PageInk.grey)
+                        if (line.mine && line.id.isNotEmpty()) {
+                            val tick = when {
+                                line.id in r.sendingIds -> "…"
+                                line.id in r.seenIds -> "✓✓"
+                                line.id in r.ackedIds -> "✓✓"
+                                else -> "✓"
+                            }
+                            val tickColour = when {
+                                line.id in r.seenIds -> Color.White
+                                line.id in r.ackedIds -> Color.White.copy(alpha = 0.6f)
+                                else -> Color.White.copy(alpha = 0.45f)
+                            }
+                            Text(tick, style = Type.caption.copy(fontWeight = FontWeight.SemiBold), color = tickColour, modifier = Modifier.padding(start = 4.dp))
+                        }
+                    }
+                }
+                // The right click's offers, floating over the bubble: the emoji and the
+                // reply. Picking one acts and closes; the cross closes; the room saying
+                // anything closes (see [Chat]).
+                if (replyMenu == line.id && line.id.isNotEmpty()) {
+                    Row(
+                        Modifier
+                            .align(if (line.mine) Alignment.TopEnd else Alignment.TopStart)
+                            .offset(y = (-16).dp)
+                            .zIndex(3f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MaterialTheme.colorScheme.background.copy(alpha = 0.97f))
+                            .border(0.5.dp, glassEdge(), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 4.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        REACTIONS.forEach { emoji ->
+                            Text(
+                                emoji, style = Type.callout,
+                                modifier = Modifier.clip(CircleShape).background(PageInk.hover).clickable {
+                                    Together.react(line.id, emoji)
+                                    onReplyMenu(null)
+                                }.padding(5.dp),
+                            )
+                        }
+                        PageIconButton(Glyph.Comments, "Reply", size = 30.dp, iconSize = 15.dp) {
+                            onReplyMenu(null)
+                            onReply(line)
+                        }
+                        PageIconButton(Glyph.Close, "Close", size = 30.dp, iconSize = 15.dp) { onReplyMenu(null) }
+                    }
                 }
             }
         }

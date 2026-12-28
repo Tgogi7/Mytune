@@ -188,6 +188,7 @@ internal class RoomSession(
 
     fun start() {
         update { it.copy(myId = me) }
+        JamLog.event("room", "${if (hosting) "hosting" else "joining"} ${code.pretty} as $myName over ${pool::class.simpleName ?: ""}")
         // What was said before this phone was last thrown out of the room, so
         // rejoining isn't starting the conversation over (see [RoomChatLog]).
         chatLog?.load(MAX_CHAT)?.takeIf { it.isNotEmpty() }?.let { saved ->
@@ -216,18 +217,31 @@ internal class RoomSession(
         }
         // Opening a message is AES and JSON (and, the first time, the room
         // key's derivation): done off the main thread, handled on it in order.
+        // Whatever one message does wrong is said and skipped — a listener
+        // must never lose the room because one message didn't open.
         jobs += main.launch {
             pool.events.collect { event ->
                 if (event.pubkey == me) return@collect
-                val opened = withContext(Dispatchers.Default) {
-                    roomKey?.open(event.content)?.let { Msg.decode(it)?.to(true) }
-                        ?: code.open(event.content)?.let { Msg.decode(it)?.to(false) }
+                val opened = try {
+                    withContext(Dispatchers.Default) {
+                        roomKey?.open(event.content)?.let { Msg.decode(it)?.to(true) }
+                            ?: code.open(event.content)?.let { Msg.decode(it)?.to(false) }
+                    }
+                } catch (e: Exception) {
+                    JamLog.event("error", "opening a message failed: ${e.javaClass.simpleName}${e.message?.let { " — ${it.take(120)}" } ?: ""}")
+                    null
                 } ?: return@collect
                 val (msg, inRoom) = opened
                 // Only knocking and the host's answers travel under the code; anything
                 // else sealed that way is from someone who wasn't let in.
                 if (!inRoom && !Msg.inLobby(msg)) return@collect
-                if (hosting) hostHandle(event.pubkey, msg) else guestHandle(event.pubkey, msg)
+                try {
+                    if (hosting) hostHandle(event.pubkey, msg) else guestHandle(event.pubkey, msg)
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    JamLog.event("error", "handling a ${msg::class.simpleName} failed: ${e.javaClass.simpleName}${e.message?.let { " — ${it.take(120)}" } ?: ""}")
+                    Log.w(TAG, "handling a room message failed", e)
+                }
             }
         }
         // Signing is BigInteger work; keep it off the main thread, in order.
@@ -237,18 +251,27 @@ internal class RoomSession(
             Schnorr.warmUp()
             code.seal("")
             for (m in outbox) {
-                val text = Msg.encode(m)
-                // A guest not yet let in has no room key, and nothing to say in the room.
-                val content = if (Msg.inLobby(m)) code.seal(text) else roomKey?.seal(text) ?: continue
-                val event = NostrEvent.signed(key, Together.KIND, listOf(listOf("t", code.tag)), content)
-                if (!pool.publish(event)) {
-                    Log.w(TAG, "no relay connected for ${m::class.simpleName}")
-                    JamLog.event("relay", "no relay connected — a ${m::class.simpleName} was dropped")
+                // One message that fails to seal or send must never end the
+                // sending: it's said and the next one goes out.
+                try {
+                    val text = Msg.encode(m)
+                    // A guest not yet let in has no room key, and nothing to say in the room.
+                    val content = if (Msg.inLobby(m)) code.seal(text) else roomKey?.seal(text) ?: continue
+                    val event = NostrEvent.signed(key, Together.KIND, listOf(listOf("t", code.tag)), content)
+                    if (!pool.publish(event)) {
+                        Log.w(TAG, "no relay connected for ${m::class.simpleName}")
+                        JamLog.event("relay", "no relay connected — a ${m::class.simpleName} was dropped")
+                    }
+                    // A chat line handed to any relay stops being a clock and
+                    // becomes a tick (see [Room.sendingIds]); one that wasn't,
+                    // stays a clock — that it never left is the truth of it.
+                    if (m is Msg.Chat && m.id.isNotEmpty() && roomKey != null) update { r -> r.copy(sendingIds = r.sendingIds - m.id) }
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    JamLog.event("error", "sending a ${m::class.simpleName} failed: ${e.javaClass.simpleName}${e.message?.let { " — ${it.take(120)}" } ?: ""}")
+                    Log.w(TAG, "sending a room message failed", e)
+                    if (m is Msg.Chat && m.id.isNotEmpty()) update { r -> r.copy(sendingIds = r.sendingIds - m.id) }
                 }
-                // A chat line handed to any relay stops being a clock and
-                // becomes a tick (see [Room.sendingIds]); one that wasn't,
-                // stays a clock — that it never left is the truth of it.
-                if (m is Msg.Chat && m.id.isNotEmpty() && roomKey != null) update { r -> r.copy(sendingIds = r.sendingIds - m.id) }
             }
         }
         if (hosting) startHost() else startGuest()
@@ -263,6 +286,7 @@ internal class RoomSession(
     }
 
     fun stop(saying: Boolean) {
+        JamLog.event("room", "leaving ${code.pretty}")
         if (saying) send(if (hosting) Msg.End else Msg.Bye)
         // Left on purpose: the conversation is over for good, not paused.
         if (saying) chatLog?.clear()
@@ -452,8 +476,14 @@ internal class RoomSession(
             members = memberList(),
             open = open,
         )
+        val before = lastSent
         lastSent = s
         lastSentLocal = System.currentTimeMillis()
+        // Said only when what the room hears changes, so the log follows the
+        // music without a line for every two-second heartbeat.
+        if (track?.id != before?.track?.id || s.playing != before?.playing) {
+            JamLog.event("room", "host: ${if (s.playing) "playing" else "paused"} ${track?.title ?: "nothing"}")
+        }
         update { it.copy(track = track, hostPrivate = s.private, open = open, members = s.members, queue = upcoming, playing = s.playing, posMs = s.pos, posAt = s.at) }
         send(s)
     }
@@ -505,6 +535,7 @@ internal class RoomSession(
                     t.station?.let(Radio::played)
                     putAdded(t.id, who)
                     p.addToQueue(t.toSong())
+                    JamLog.event("queue", "$who added \"${t.title}\" to the end of the queue")
                     addChat(ChatLine("", com.opentune.i18n.Tr.f("{0} added {1}", who, t.title), system = true))
                     return
                 }
@@ -514,6 +545,7 @@ internal class RoomSession(
                     t.station?.let(Radio::played)
                     putAdded(t.id, who)
                     p.playNow(t.toSong())
+                    JamLog.event("queue", "$who played \"${t.title}\" now")
                     addChat(ChatLine("", com.opentune.i18n.Tr.f("{0} played {1}", who, t.title), system = true))
                     return
                 }
@@ -522,7 +554,7 @@ internal class RoomSession(
                     "play" -> p.play()
                     "pause" -> p.pause()
                     "seek" -> p.seekTo(msg.pos)
-                    "next" -> p.skipNext()
+                    "next" -> { p.skipNext(); JamLog.event("queue", "$who skipped to the next song") }
                     "prev" -> p.skipPrevious()
                     "move" -> hostMove(msg.pos.toInt(), msg.to, who)
                     "remove" -> msg.track?.let { hostRemove(it, who) }
@@ -565,6 +597,7 @@ internal class RoomSession(
         // one it lands on, which is what the queue's own drag hands it (see
         // queueDragMove); room places are those same places as shown.
         p.moveQueueItem(queueFrom, order[to])
+        JamLog.event("queue", "$who moved \"$title\" from place ${from + 1} to ${to + 1}")
         addChat(ChatLine("", com.opentune.i18n.Tr.f("{0} moved {1}", who, title), system = true))
     }
 
@@ -574,6 +607,7 @@ internal class RoomSession(
         val at = p.upNext.value.firstOrNull { i -> p.queue.value.getOrNull(i)?.videoId == track.id } ?: return
         addedAt.remove(track.id); addedBy.remove(track.id)
         p.removeQueueItem(at)
+        JamLog.event("queue", "$who removed \"${track.title}\" from the queue")
         addChat(ChatLine("", com.opentune.i18n.Tr.f("{0} removed {1}", who, track.title), system = true))
     }
 
@@ -690,10 +724,17 @@ internal class RoomSession(
                 val r = state.value ?: continue
                 if (r.phase == Phase.Live && System.currentTimeMillis() - lastAt > HOST_TIMEOUT_MS) {
                     update { it.copy(phase = Phase.LostHost) }
+                    JamLog.event("room", "lost touch with the host (${HOST_TIMEOUT_MS / 1000}s without a word)")
                     notice("Lost touch with the host")
                     setRate(1f)
                 }
-                if (r.phase == Phase.Live) last?.let { follow(it, fresh = false) }
+                // A guest that drifts out of step is put back by the host's state;
+                // if putting it back throws, the room must keep being listened to.
+                if (r.phase == Phase.Live) try {
+                    last?.let { follow(it, fresh = false) }
+                } catch (e: Exception) {
+                    JamLog.event("error", "following the host failed: ${e.javaClass.simpleName}${e.message?.let { " — ${it.take(120)}" } ?: ""}")
+                }
             }
         }
     }
@@ -724,6 +765,7 @@ internal class RoomSession(
                 // A heartbeat that left the queue out carries the last state's queue.
                 val s = if (msg.nextSame) msg.copy(next = last?.next ?: emptyList()) else msg
                 val first = last == null
+                if (first) JamLog.event("room", "the host answered: ${s.host}, ${s.members.size} in, ${s.next.size} queued")
                 val before = last?.members?.map { it.id }?.toSet()
                 last = s
                 lastAt = now
@@ -1102,11 +1144,16 @@ internal class RoomSession(
         c.ms = maxOf(c.ms, v.ms)
         val cfg = c.cfg
         if (c.live && cfg != null) {
-            // Talk is heard as it comes, in order.
-            while (c.parts.containsKey(c.played)) {
-                val done = c.lastSeq == c.played
-                talkSink.talk(clipId, from, cfg, c.parts.getValue(c.played), done)
-                c.played++
+            // Talk is heard as it comes, in order; if hearing a piece throws,
+            // it's said and the pieces after it still go out.
+            try {
+                while (c.parts.containsKey(c.played)) {
+                    val done = c.lastSeq == c.played
+                    talkSink.talk(clipId, from, cfg, c.parts.getValue(c.played), done)
+                    c.played++
+                }
+            } catch (e: Exception) {
+                JamLog.event("error", "playing incoming talk failed: ${e.javaClass.simpleName}${e.message?.let { " — ${it.take(120)}" } ?: ""}")
             }
         }
         if (c.live) {

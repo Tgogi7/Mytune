@@ -79,15 +79,12 @@ internal fun StickerBubble(data: String, modifier: Modifier = Modifier) {
     Image(bitmap = bitmap, contentDescription = com.opentune.i18n.Tr.t("sticker"), modifier = modifier.heightIn(max = 148.dp).clip(RoundedCornerShape(10.dp)))
 }
 
-/** A GIF by its link, as large as a sticker and no larger, so a chat of them still reads. */
+/** A GIF by its link, moving — as tall as a sticker and no larger, so a chat of them still reads
+ * (see [AnimatedGif]: the frames are decoded here, so what arrives for this listener moves
+ * exactly as it does on every other screen in the room). */
 @Composable
 internal fun GifBubble(url: String, modifier: Modifier = Modifier) {
-    AsyncImage(
-        model = url,
-        contentDescription = com.opentune.i18n.Tr.t("GIF"),
-        contentScale = ContentScale.Crop,
-        modifier = modifier.heightIn(max = 148.dp).aspectRatio(1.35f).clip(RoundedCornerShape(10.dp)),
-    )
+    AnimatedGifBubble(url, modifier)
 }
 
 /** A voice note with its play button: one tap hears it, another stops it. */
@@ -242,10 +239,20 @@ private fun GifSheet(onGif: (String) -> Unit) {
         if (searching) return
         searching = true
         scope.launch {
-            val page = GifLinks.searchPage(query.ifBlank { "hi" }, if (more) next else null)
+            // The token this page is asked with: the last one's for more of it,
+            // none for a search that starts over (so the last search's token
+            // can't be mistaken for this one's, and end it after a page).
+            val before = if (more) next else null
+            val page = GifLinks.searchPage(query.ifBlank { "hi" }, before)
+            // A fresh search starts from nothing, so nothing of the search
+            // before it can be mistaken for a picture this one already showed.
             if (!more) gifs = emptyList()
-            gifs = gifs + (page?.gifs ?: emptyList())
-            next = page?.next
+            val fresh = (page?.gifs ?: emptyList()).filter { it !in gifs }
+            gifs = gifs + fresh
+            // A page that brought nothing new, or whose token came back the one
+            // it was asked with, is the search's end: asking again would only
+            // show the same GIFs over again.
+            next = if (fresh.isNotEmpty() && page?.next != null && page.next != before) page.next else null
             searching = false
         }
     }

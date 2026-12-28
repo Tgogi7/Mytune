@@ -7,6 +7,7 @@ import com.opentune.data.together.RoomCode
 import com.opentune.data.together.RoomPlayer
 import com.opentune.data.together.RoomSession
 import com.opentune.data.together.RoomTransport
+import com.opentune.data.together.Schnorr
 import com.opentune.data.together.Together
 import java.util.concurrent.Executors
 import kotlinx.coroutines.CoroutineScope
@@ -50,6 +51,22 @@ class TogetherTest {
             override fun start() = Unit
             override fun publish(event: NostrEvent) = flow.tryEmit(event)
             override fun close() = Unit
+        }
+
+        /**
+         * A poisoned event, as a relay in a bad moment can hand over: sealed under the room
+         * code but opening to something that isn't a message at all. The listener must say so
+         * and carry on — the room's listening was dying on one of these before, whole chats
+         * freezing while everything else kept working.
+         */
+        fun poison(code: RoomCode) {
+            val event = NostrEvent.signed(
+                Schnorr.newPrivateKey(),
+                Together.KIND,
+                listOf(listOf("t", code.tag)),
+                code.seal("neither json nor a message"),
+            )
+            flow.tryEmit(event)
         }
     }
 
@@ -117,6 +134,48 @@ class TogetherTest {
     }
 
     private fun song(n: Int) = Song("t${n.toString().padStart(10, '0')}", "Song $n", "Artist", null, "3:30")
+
+    /**
+     * One broken thing on the wire must never end the room's listening: a message that isn't
+     * one, and a piece of talk whose hearing throws, each said and skipped — before, either
+     * one of them froze a whole chat in place, everything else carrying on around it.
+     */
+    @Test fun aBrokenMessageNeverEndsTheListening() = runBlocking {
+        val hub = Hub()
+        val code = RoomCode.generate()
+        val phone = PhonePlayer()
+        val hostState = MutableStateFlow<Together.Room?>(Together.Room(code, true, "Asha"))
+        val guestState = MutableStateFlow<Together.Room?>(Together.Room(code, false, "Ravi"))
+        lateinit var host: RoomSession
+        lateinit var guest: RoomSession
+        onThread {
+            host = RoomSession(code, "Asha", true, DesktopRoomPlayer, hub.transport(), hostState, {}, scope, askToJoin = false).also { it.start() }
+            // The talk sink that throws, standing in for whatever a real one can meet:
+            // hearing it must be said and skipped, not the end of listening.
+            val brokenSink = com.opentune.data.together.TalkSink { _, _, _, _, _ -> error("the sink is broken") }
+            guest = RoomSession(code, "Ravi", false, phone, hub.transport(), guestState, {}, scope, askToJoin = false, talkSink = brokenSink).also { it.start() }
+        }
+        waitFor("the guest is in") { guestState.value!!.phase == Together.Phase.Live }
+
+        // A poisoned event on the wire: sealed with the room's code, but opening to
+        // nothing that makes a message.
+        hub.poison(code)
+        delay(200)
+
+        // A live voice piece whose hearing throws on the guest.
+        onThread {
+            host.sendVoice("clip1", 0, byteArrayOf(0x14, 0x08), listOf(ByteArray(64)), 1_000, last = true, live = true, allFrames = emptyList(), allCfg = byteArrayOf(0x14, 0x08))
+        }
+        delay(400)
+
+        // The chat after both still arrives, both ways.
+        onThread { host.say("still listening?") }
+        waitFor("the guest reads it") { guestState.value!!.chat.any { !it.mine && it.text == "still listening?" } }
+        onThread { guest.say("yes, still here") }
+        waitFor("the host reads it") { hostState.value!!.chat.any { !it.mine && it.text == "yes, still here" } }
+        onThread { host.stop(saying = true) }
+        onThread { guest.stop(saying = false) }
+    }
 
     @Test fun aPhoneJoinsARoomThisComputerHosts() = runBlocking {
         val hub = Hub()

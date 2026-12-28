@@ -203,6 +203,12 @@ object Player {
             _shuffled.value = false
             _queue.value = list
         }
+        // The host playing a list of its own picking: the songs say it was them
+        // in the room's queue (see [RoomSession.markMine]) — a host's hands, so
+        // the tags name them. A guest's queue is the room's own; nothing to say.
+        if (list.isNotEmpty() && com.opentune.data.together.Together.room.value?.let { it.hosting && it.phase == com.opentune.data.together.Together.Phase.Live } == true) {
+            com.opentune.data.together.Together.markMine(list)
+        }
         open(start.coerceIn(list.indices), atMs, paused)
     }
 
@@ -219,6 +225,20 @@ object Player {
      * acting here. Returns true when the room took the control.
      */
     @Volatile internal var intercept: ((com.opentune.data.together.Together.Control) -> Boolean)? = null
+
+    /**
+     * Whether a Listen together room owns this queue right now: a guest
+     * following one has the room's queue in place of their own (see
+     * [replaceUpcoming]), and the host's queue IS the room's. While one is on,
+     * nothing of the listener's own — the radio, autoplay's reordering, its
+     * additions — moves a song of it: the queue is the room's, and only the
+     * room moves it. Nothing here keeps the host from playing what it likes
+     * (that's what a room is); only the automatic is quiet.
+     */
+    private fun inRoom() = com.opentune.data.together.Together.room.value?.phase == com.opentune.data.together.Together.Phase.Live
+
+    private fun followingRoom() =
+        com.opentune.data.together.Together.room.value?.let { it.phase == com.opentune.data.together.Together.Phase.Live && !it.hosting } == true
 
     fun play() { if (!wanted) toggle() }
     fun pause() { if (wanted) toggle() }
@@ -294,6 +314,12 @@ object Player {
 
     /** A radio from [song]: the song now, then YouTube Music's up-next for it, ranked for this listener. */
     fun startRadio(song: Song) {
+        // Following a room, the radio is the host's to start: this queue holds
+        // the room's songs, and they'd be traded for a stranger's picks.
+        if (followingRoom()) {
+            com.opentune.data.together.JamLog.event("queue", "the radio was refused: this queue is a room's")
+            return
+        }
         playAll(listOf(song), 0)
         if (!isYouTubeId(song.videoId)) return
         // Only ever added to this queue: another song started meanwhile has its own.
@@ -396,7 +422,10 @@ object Player {
         when {
             i in _queue.value.indices -> open(i)
             _repeat.value == Repeat.ALL && _queue.value.isNotEmpty() -> open(0)
-            AppSettings.playback.value.autoplay -> autoplayAfter(i - 1)
+            // A room following this queue has its own next song coming on the host's
+            // word: autoplay's radio must not fill the silence with something of
+            // this listener's own — that was the room going its own way.
+            AppSettings.playback.value.autoplay && !followingRoom() -> autoplayAfter(i - 1)
             else -> pauseAll()
         }
     }
@@ -1139,6 +1168,8 @@ object Player {
      */
     private fun steerAfterSkip() {
         if (_shuffled.value || _repeat.value == Repeat.ONE) return
+        // A room's queue is ordered by the room: no re-ranking moves its songs.
+        if (inRoom()) return
         val q = _queue.value
         val at = _index.value
         val from = at + 2

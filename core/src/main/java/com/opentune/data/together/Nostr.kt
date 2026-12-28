@@ -131,7 +131,7 @@ class RelayPool(
     /** Cuts short every relay's wait before its next try (see [wake]). */
     private val wakeups = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
 
-    private val _events = MutableSharedFlow<NostrEvent>(extraBufferCapacity = 256)
+    private val _events = MutableSharedFlow<NostrEvent>(extraBufferCapacity = 1024)
     override val events: SharedFlow<NostrEvent> = _events.asSharedFlow()
 
     /** How many relays are connected right now. */
@@ -149,6 +149,7 @@ class RelayPool(
             val ws = client.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     synchronized(open) { open += url; _connected.value = open.size }
+                    JamLog.event("relay", "$url is carrying the room (${open.size} now)")
                     backoff = 2_000L
                     webSocket.send(buildJsonArray { add(JsonPrimitive("REQ")); add(JsonPrimitive(SUB)); filters.forEach { add(it) } }.toString())
                 }
@@ -159,6 +160,7 @@ class RelayPool(
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     Log.w(TAG, "$url: ${t.message}")
+                    JamLog.event("relay", "$url dropped: ${t.message?.take(80) ?: t.javaClass.simpleName}")
                     done.complete(Unit)
                 }
             })
@@ -177,7 +179,11 @@ class RelayPool(
             "EVENT" -> {
                 val event = (msg.getOrNull(2) as? JsonObject)?.let(NostrEvent::parse) ?: return
                 val fresh = synchronized(seen) { seen.put(event.id, Unit) == null }
-                if (fresh) _events.tryEmit(event)
+                if (fresh && !_events.tryEmit(event)) {
+                    // A room this far behind is said to be: a message lost is a
+                    // symptom worth reading back.
+                    JamLog.event("relay", "the room fell behind and an event was dropped")
+                }
             }
             "OK" -> if ((msg.getOrNull(2) as? JsonPrimitive)?.content == "false") {
                 Log.w(TAG, "$url refused: ${msg.getOrNull(3)}")
