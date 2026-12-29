@@ -77,8 +77,8 @@ internal interface RoomTransport {
  * with no brain answers honestly that the DJ isn't connected yet.
  */
 internal interface DjBrain {
-    /** Someone let into the room asked the DJ for something. */
-    fun ask(from: String, name: String, request: Msg.DjRequest)
+    /** Someone let into the room asked the DJ for something, or the room itself did (see "fill"). */
+    suspend fun ask(from: String, name: String, request: Msg.DjRequest)
 }
 
 /** Where a room's voice clips go to be heard as they arrive. */
@@ -141,7 +141,9 @@ private const val LOCAL_MS = 1_500L
 private class Member0(val name: String, var lastSeen: Long)
 
 /** The DJ's name in the chat and on the songs it adds, and the id its lines come under. */
-internal const val DJ_NAME = "DJ"
+internal const val DJ_NAME = "DJ Nep"
+/** How many songs the DJ puts in when the queue runs dry (see [DjSettings.fill]). */
+private const val DJ_FILL = 10
 internal const val DJ_ID = "dj"
 
 /**
@@ -164,8 +166,8 @@ internal class RoomSession(
     private val chatLog: RoomChatLog? = null,
     private val hereMs: Long = HERE_MS,
     private val memberTimeoutMs: Long = MEMBER_TIMEOUT_MS,
-    /** The DJ's brain on the host (see [DjBrain]); null answers that it isn't connected. */
-    private val djBrain: DjBrain? = null,
+    /** The DJ's brain on the host (see [DjNep]); the room's own unless a test hands one in. */
+    djBrainFactory: ((RoomSession) -> DjBrain)? = null,
 ) {
     private val key = Schnorr.newPrivateKey()
     private val me = Schnorr.publicKey(key).toHex()
@@ -194,6 +196,22 @@ internal class RoomSession(
     private var open = false
     /** What the host lets the DJ do (see [DjSettings]); carried in every state so every phone knows. */
     private var dj = DjSettings()
+    /** True while the DJ is looking songs up, so a second ask doesn't pile onto the first. */
+    private var djBusy = false
+    /** Everything the room has played or queued, by id: the DJ never repeats any of it. */
+    private val djKnown = linkedSetOf<String>()
+    /** The last songs the room played, newest first: what the queue is filled from when it runs dry. */
+    private val djRecent = ArrayList<Song>()
+    /** Not before this: a fill that found nothing waits a minute before trying again, instead of every tick. */
+    private var djFillNotBefore = 0L
+    /** DJ Nep, on the host (see [DjNep]): the catalogue's answers, labelled and said, with no AI. */
+    private val djBrain: DjBrain = djBrainFactory?.invoke(this) ?: DjNep(
+        known = { synchronized(djKnown) { djKnown.toSet() } },
+        recent = { synchronized(djRecent) { djRecent.toList() } },
+        add = { songs -> djAdd(songs) },
+        say = { text -> djLine(text) },
+        ask = { to, text, options -> djPrivate(to, text, kind = "confirm", options = options) },
+    )
     private var lastSent: Msg.State? = null
     private var lastSentLocal = 0L
     /** Who put each queued song in the room's queue, by id; songs the host plays itself need no entry. */
@@ -391,6 +409,23 @@ internal class RoomSession(
                 val jumped = sent != null && sent.track != null &&
                     kotlin.math.abs(pos - targetPosition(sent, now, 0)) > 2_000
                 if (jumped || now - lastSentLocal > (if (p.playWhenReady.value) HEARTBEAT_MS else PAUSED_HEARTBEAT_MS)) sendState()
+                // What's playing and what's queued is what the DJ knows not to repeat.
+                p.currentSong.value?.videoId?.let { id ->
+                    synchronized(djKnown) { djKnown += id; while (djKnown.size > 600) djKnown.remove(djKnown.first()) }
+                    if (djRecent.firstOrNull()?.videoId != id) { djRecent.add(0, p.currentSong.value!!); while (djRecent.size > 20) djRecent.removeAt(djRecent.size - 1) }
+                }
+                p.queue.value.forEach { q -> synchronized(djKnown) { djKnown += q.videoId } }
+                // The queue is running dry and the host wants it kept full: the DJ fills it from what played last.
+                if (dj.on && dj.fill && !djBusy && now >= djFillNotBefore && p.playWhenReady.value && p.currentSong.value != null && p.upNext.value.size <= 1) {
+                    djBusy = true
+                    djFillNotBefore = now + 60_000
+                    JamLog.event("dj", "the queue is nearly empty (${p.upNext.value.size} to come): filling it")
+                    main.launch {
+                        try { djBrain.ask("", DJ_NAME, Msg.DjRequest("fill", "", DJ_FILL)) }
+                        catch (e: Exception) { JamLog.event("error", "the DJ couldn't fill the queue: ${e.javaClass.simpleName}") }
+                        djBusy = false
+                    }
+                }
                 if (requests.values.removeAll { now - it.lastSeen > REQUEST_TIMEOUT_MS }) update { it.copy(requests = requestList()) }
                 val gone = members.filterValues { now - it.lastSeen > memberTimeoutMs }
                 if (gone.isNotEmpty()) {
@@ -661,9 +696,15 @@ internal class RoomSession(
                 if (!dj.on || (if (msg.action == "queue") !dj.queue else !dj.song)) {
                     djPrivate(from, com.opentune.i18n.Tr.t("The DJ isn't taking that request in this room"))
                 } else {
-                    val brain = djBrain
-                    if (brain == null) djPrivate(from, com.opentune.i18n.Tr.t("The DJ heard you, but its song-picking isn't connected in this build yet"))
-                    else brain.ask(from, who, msg)
+                    // One ask at a time: the catalogue is asked off the main thread, and the answer goes back to the asker.
+                    main.launch {
+                        try { djBrain.ask(from, who, msg) }
+                        catch (e: Exception) {
+                            if (e is kotlinx.coroutines.CancellationException) throw e
+                            JamLog.event("error", "the DJ couldn't answer $who: ${e.javaClass.simpleName}${e.message?.let { " — ${it.take(120)}" } ?: ""}")
+                            djPrivate(from, com.opentune.i18n.Tr.t("The DJ couldn't look that up just now. Try again in a moment."))
+                        }
+                    }
                 }
             }
             else -> Unit
@@ -877,6 +918,7 @@ internal class RoomSession(
                         // Where the room is: said on the local clock (see [Room.nowMs]),
                         // so the panel's own reading of it needs no clock talk.
                         playing = s.playing, posMs = s.pos, posAt = s.at - offset,
+                        dj = s.dj,
                     )
                 }
                 if (first) addChat(ChatLine("", com.opentune.i18n.Tr.f("You joined {0}'s room", s.host), system = true))

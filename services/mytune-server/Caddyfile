@@ -1,0 +1,45 @@
+# Mytune's server, behind cloudflared (which answers on the Internet with HTTPS
+# and hands everything to this file on 127.0.0.1:8080). One hostname, three things:
+#   /api/stream/<id>   the music proxy        (proxy.py,       127.0.0.1:8000)
+#   /relay             the jam's own relay    (nostr-rs-relay, 127.0.0.1:8081)
+#   /subir.php, /i/    the stickers and GIFs  (php-fpm,        /var/www/subida)
+#
+# Change EL_TOKEN_SECRETO below to the token you generated (step 2 of the guide).
+{
+	auto_https off
+}
+
+:8080 {
+	encode zstd gzip
+
+	# The jam's relay: only the house's token opens it. The app connects to
+	# wss://…/relay?token=… (see Together.tunnelRelay), so the token is in the
+	# address and can be checked here before the relay is reached.
+	@relay path /relay
+	handle @relay {
+		@wrongToken not query token=EL_TOKEN_SECRETO
+		respond @wrongToken 403
+		reverse_proxy 127.0.0.1:8081
+	}
+
+	# The music proxy: it checks the token itself (proxy.py).
+	handle /api/stream/* {
+		reverse_proxy 127.0.0.1:8000
+	}
+
+	# Stickers and GIFs (see subir.php): the upload and the pictures, open to
+	# whoever has the picture's unguessable name, as with any public host.
+	handle /subir.php {
+		root * /var/www/subida
+		php_fastcgi unix//run/php/php-fpm.sock
+	}
+	handle /i/* {
+		root * /var/www/subida
+		file_server
+	}
+
+	# Anything else: nothing.
+	handle {
+		respond 404
+	}
+}

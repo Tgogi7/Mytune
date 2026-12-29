@@ -1,0 +1,16 @@
+[Unit]
+Description=Mytune music proxy (the app's songs go through this server)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=www-data
+Environment=MYTUNE_TOKEN=PON_AQUI_EL_TOKEN
+Environment=MYTUNE_PORT=8000
+Environment=MYTUNE_QUIET=1
+ExecStart=/opt/mytune/venv/bin/python /opt/mytune/proxy.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

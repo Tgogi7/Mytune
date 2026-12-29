@@ -1,14 +1,5 @@
 # Entorno de compilación Mytune — tarjeta de preparación
 
-> **Actualizado el 29/12/2026.** Cambios de esta ronda: todo el montaje (JDK,
-> SDK de Android, licencias, paquetes) está en un solo script,
-> `setup_env.sh` (se entrega aparte): se lanza en segundo plano y en ~4 minutos
-> deja el entorno listo. Gradle se lanza con `gw.sh <tarea>` (también aparte),
-> que ya lleva las banderas de abajo. Los tests del escritorio son **176** hoy.
-> Los procesos lanzados con `nohup … &` desde la shell **mueren al cerrarse la
-> shell**: lo que deba seguir corriendo se lanza con el modo "en segundo plano"
-> de la herramienta, no con `&`.
-
 > **Para qué es este documento:** la próxima vez que haya que verificar el proyecto
 > Mytune (compilar y probar antes de entregar), este archivo se le pasa a la IA al
 > empezar, para que monte el entorno de una sola pasada, sin descubrir de nuevo
@@ -52,14 +43,6 @@ Con `cd` en la raíz del repo y con esto siempre delante:
 
 ```
 GRADLE_USER_HOME=/home/z/my-project/gradle-home JAVA_HOME=/home/z/my-project/jdk
-```
-
-Los dos scripts (`setup_env.sh`, `gw.sh`) se guardan en
-`/home/z/my-project/scripts/` y se lanzan así:
-
-```
-bash /home/z/my-project/scripts/setup_env.sh          # una sola vez
-/home/z/my-project/scripts/gw.sh :desktop:compileKotlin   # ya lleva las banderas
 ```
 
 1. **Compila el escritorio** (~2 min tras calentar):
@@ -148,7 +131,7 @@ bash /home/z/my-project/scripts/setup_env.sh          # una sola vez
 1. `chmod +x gradlew` (si toca).
 2. `local.properties` con el `sdk.dir`.
 3. `:desktop:compileKotlin` verde.
-4. `:desktop:test` verde (176 tests; los de red viva saltan solos).
+4. `:desktop:test` verde (los ~176 tests; los de red viva saltan solos).
 5. `:app:compileDebugKotlin` verde.
 6. `CAMBIOS.md` con la ronda nueva escrita.
 7. Zip sin `.git`/`build`/`local.properties`; el doc de entorno APARTE.

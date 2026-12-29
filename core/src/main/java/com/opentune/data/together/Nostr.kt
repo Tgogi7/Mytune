@@ -112,11 +112,14 @@ data class NostrEvent(
  * out every few seconds, and a public relay that sees the same phone
  * writing to ten of them at once starts refusing ("you are noting too
  * much", then a ban — see CAMBIOS.md). So an event goes to at most
- * [publishTo] relays: the healthiest connected ones, in order, starting
- * with the house's own relay when one is set (see [ownRelay]). A relay
+ * [publishTo] relays: the healthiest connected ones, in order. A relay
  * that refused an event is left alone for a while, and the next one in
  * line takes its turn. Every relay still listens, so a guest hears the
  * host through whichever relays the two share.
+ *
+ * The house's tunnel (see SERVIDOR-DEBIAN.md) is the same pool with one
+ * relay — the Debian's own — and [publishTo] 1: nothing public is
+ * connected at all while a room travels by it.
  */
 class RelayPool(
     private val urls: List<String>,
@@ -159,12 +162,6 @@ class RelayPool(
     override fun start() {
         urls.forEach { url -> jobs += scope.launch { keepConnected(url) } }
     }
-
-    /**
-     * The house's own relay (see SERVIDOR-DEBIAN.md): when set, it's first in
-     * [urls] and so first to publish through and last to be left out.
-     */
-    @Volatile var ownRelay: String? = null
 
     private suspend fun keepConnected(url: String) {
         var backoff = 2_000L
@@ -247,8 +244,8 @@ class RelayPool(
         val pool = if (healthy.isEmpty()) openNow else healthy
         val targets = pool
             .sortedWith(
-                compareBy<String> { if (it == ownRelay) 0 else 1 } // the house's relay first
-                    .thenByDescending { url -> synchronized(health) { health[url]?.okAt } ?: 0L }, // then those that took an event most recently
+                // Those that took an event most recently go first.
+                compareByDescending<String> { url -> synchronized(health) { health[url]?.okAt } ?: 0L }
             )
             .take(publishTo.coerceAtLeast(1))
             .mapNotNull { synchronized(sockets) { sockets[it] } }

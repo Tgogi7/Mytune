@@ -563,6 +563,11 @@ private fun RoomSettings(r: Together.Room) {
                     "/song and a name, or a piece of the lyric: it confirms with whoever asked before playing it",
                     dj.song, { Together.setDj(dj.copy(song = it)) },
                 )
+                ToggleRow(
+                    "Keep the queue full",
+                    "When a song or less is left, the DJ puts in ten more, going by what played last — instead of the automatic radio",
+                    dj.fill, { Together.setDj(dj.copy(fill = it)) },
+                )
             }
         } else {
             ToggleRow(

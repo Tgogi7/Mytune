@@ -71,8 +71,8 @@ es que ese relay no quiere este tráfico.
 
 | Cambio | Antes | Ahora |
 | --- | --- | --- |
-| Lista de relays | 10, de los que 4 servían | 12 probados uno a uno (todos aceptaron 20 eventos seguidos a 2 s) + tu propio relay si lo configuras |
-| A cuántos relays se publica | A todos (10) | A los **3 más sanos**, rotando si uno rechaza; tu relay propio va primero |
+| Lista de relays | 10, de los que 4 servían | 12 probados uno a uno (todos aceptaron 20 eventos seguidos a 2 s); con "La jam por tu túnel" encendido, solo tu servidor |
+| A cuántos relays se publica | A todos (10) | A los **3 más sanos**, rotando si uno rechaza; por el túnel, solo a tu servidor |
 | Latido del anfitrión | cada 2 s (8 s en pausa) | cada **4 s** (12 s en pausa): los invitados ya calculan la posición entre latidos |
 | Tolerancia del invitado | 25 s | 24 s (6 latidos seguidos perdidos) |
 | "Tocar la puerta" del invitado | cada 2 s fijo | 2, 4, 8… hasta 15 s |
@@ -104,19 +104,22 @@ el de Google) y muestra, minuto a minuto, qué tuvo despierto al teléfono: la
 radio, el wake lock, el CPU por aplicación. Con eso se ve si Connect o el
 reproductor pesan más que la sala. Pásame esos dos `.txt` y los leo.
 
-## 6. Un solo servidor propio (lo que preguntabas)
+## 6. Un solo servidor propio: el túnel de Cloudflare
 
-**Conviene, y ya está preparado en la app.** Un relay Nostr en tu Debian no
-tiene límites de nadie, no te banea y no cae en 503; el tráfico es mínimo (unos
-centímetros de ancho de banda al día) y el software es un binario de 10 MB que
-usa ~20 MB de RAM. Las instrucciones están en `SERVIDOR-DEBIAN.md`, paso nuevo
-"Paso 6". En la app: Ajustes → Listen together → "Un relay propio". Mientras
-lo dejes vacío, la app usa los 12 públicos; cuando pongas la dirección, tu
-relay va primero y los públicos quedan de respaldo, así una caída del servidor
-no cierra la sala.
+**Conviene, y ya está soportado en la app.** En vez de un relay suelto, la
+guía `SERVIDOR-DEBIAN.md` monta **un solo enlace** (`https://musica.tudominio.com`,
+vía Cloudflare Tunnel, sin abrir puertos) que lleva tres cosas con el mismo
+token: el proxy de música (el audio lo descarga tu Debian y te lo reenvía),
+el relay de la jam y las subidas de stickers.
 
-Lo que **no** resuelve un relay propio: el gasto de la radio por cada mensaje.
-Por eso los cambios del latido y del lock Wi-Fi van aparte.
+En la app: configura el proxy de música (dirección y token) y enciende
+**"La jam por tu túnel"**. Manda el anfitrión: con el interruptor encendido,
+la sala usa una sola conexión (tu servidor) y los invitados lo siguen solos;
+apagado, usa los relays públicos. Nunca ambos a la vez: eso es lo que baja
+el gasto de batería, además de eliminar límites y baneos ajenos.
+
+Lo que **no** resuelve el túnel por sí solo: el gasto de la radio por cada
+mensaje. Por eso los cambios del latido y del lock Wi-Fi van aparte.
 
 ## 7. La cola automática ("la cola se vacía" pero no es cierto)
 

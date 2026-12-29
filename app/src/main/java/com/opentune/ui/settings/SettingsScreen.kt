@@ -307,7 +307,7 @@ fun SettingsScreen(
                 item(key = "jamlog") { com.opentune.ui.together.JamLogCard() }
                 // The house's own upload server, when one runs (see
                 // [GifLinks.ownHost] and SERVIDOR-DEBIAN.md).
-                item(key = "ownrelay") { com.opentune.ui.together.OwnRelayCard() }
+                item(key = "jamtunnel") { com.opentune.ui.together.JamTunnelCard() }
                 item(key = "filehost") { com.opentune.ui.together.FileHostCard() }
                 if (q.isNotEmpty()) {
                     val hits = placed.filter {

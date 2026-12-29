@@ -5,6 +5,58 @@ Todo verificado: el proyecto compila completo (APK debug incluido, con el
 código nativo de core). Abre la carpeta en Android Studio y compila como
 siempre; nada de tu configuración del servidor Debian cambia.
 
+## NUEVO — ronda 2 del 29 de diciembre: el túnel de Cloudflare y DJ Nep funcionando
+
+**Todo por tu Debian: música y jam por el mismo enlace y token**
+- `SERVIDOR-DEBIAN.md` se reescribió entero como la guía exacta de montaje
+  con **Cloudflare Tunnel** (sin abrir puertos, sin DuckDNS): un dominio
+  `https://musica.tudominio.com` y un token. El servidor son tres cosas
+  detrás de un Caddy local: el proxy de música (`proxy.py`, entrega el audio
+  que yt-dlp resuelve), el relay de la jam (`nostr-rs-relay`) y las subidas
+  de stickers. Los tres archivos están en `services/mytune-server/` y
+  también copiados dentro de la guía.
+- En la app: el proxy de música se configura como siempre (dirección, token,
+  calidad) y la jam tiene **un solo interruptor, "La jam por tu túnel"**
+  (celular: tarjeta junto a "Un servidor tuyo"; PC: al final de "Music
+  proxy"). La app arma sola la dirección del relay a partir de la dirección
+  del proxy (`wss://…/relay?token=…`).
+- **Manda el anfitrión.** Con el interruptor encendido, la sala que organizas
+  va solo por tu servidor (una conexión, no doce). Apagado, va solo por los
+  relays públicos. Los invitados siguen al anfitrión: miran primero donde
+  diga su propio interruptor y, si a los 12 segundos no hay anfitrión ahí,
+  prueban el otro camino y se quedan donde esté. Nunca están los dos activos.
+- El ajuste "Un relay propio" de la ronda anterior desaparece (lo reemplaza
+  este). En el log: `the room travels by the house's tunnel` o `…by the
+  public relays`.
+
+**DJ Nep ya funciona (sin IA, gratis, en Android y PC)**
+- `/cola 10 reggaeton para bailar`: busca en el catálogo, quita lo que la sala
+  ya puso o tiene en cola, intercala artistas y añade al final con la
+  etiqueta **DJ Nep**; luego dice en el chat qué puso y para quién.
+- `/cancion despacito` (o un pedazo de letra): si la coincidencia es clara,
+  la añade y lo dice; si no, responde **solo a quien pidió** con hasta tres
+  opciones numeradas y espera `/cancion 2`.
+- `/hola` sigue siendo texto normal; `/ayuda` muestra lo que se puede pedir.
+- Nuevo interruptor del anfitrión: **"Mantener la cola llena"** — cuando
+  queda una canción o menos, DJ Nep pone diez más según lo último que sonó
+  (la radio de esa canción), en vez de la radio automática de siempre.
+- Un test nuevo de la sala (anfitrión + invitado en memoria) recorre el
+  camino entero: el comando sale del invitado, no aparece como chat, las
+  canciones entran con etiqueta "DJ Nep" en ambas pantallas y la respuesta
+  vuelve. Otro test comprueba la lectura de comandos.
+- Sobre lo que viste ("pedí algo y nunca contestó"): en la ronda anterior el
+  anfitrión respondía en privado que la elección de canciones aún no estaba
+  conectada; esa respuesta viajaba solo al que pidió. Ahora hay respuesta y
+  canciones. Si vuelve a no contestar, el log de la jam dice qué pasó
+  (`dj … asked by command`, y `error … the DJ couldn't answer`).
+
+**Planes**
+- `Plan-DJ-IA-v2.md` actualizado con tus decisiones (DJ Nep, sin voz, sin
+  conversación, cola que se rellena sola).
+- `Plan-DJ-IA-v3.md`: el plan completo de la parte de IA (un solo cliente
+  para LM Studio, Ollama, Gemini, Groq y OpenRouter; presupuesto por sala;
+  qué ve y qué no ve la IA).
+
 ## NUEVO — ronda del 29 de diciembre: relays, batería, GIF, chat y el camino del DJ
 
 **Por qué se perdía el contacto con el anfitrión (y se gastaba tanta batería)**
@@ -99,7 +151,7 @@ siempre; nada de tu configuración del servidor Debian cambia.
   `Plan-DJ-IA-v2.md`.
 
 **Verificado aquí**
-- `:desktop:compileKotlin` sin errores; `:desktop:test` en verde: **176
+- `:desktop:compileKotlin` sin errores; `:desktop:test` en verde: **178
   tests, 0 fallos** (los de red viva y capturas se saltan solos);
   `:app:compileDebugKotlin` compila con estos cambios.
 

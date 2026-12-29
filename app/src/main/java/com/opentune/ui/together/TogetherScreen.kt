@@ -98,6 +98,7 @@ import androidx.compose.material3.Slider
 import com.opentune.ui.theme.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.material3.Switch
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -2828,6 +2829,12 @@ private fun RoomSettings(r: Together.Room, modifier: Modifier = Modifier) {
                     summary = "/cancion and a name, or a piece of the lyric: it confirms with whoever asked before playing it",
                     icon = ImageVector.vectorResource(AppIcons.MusicNote),
                 )
+                RowDivider()
+                ToggleRow(
+                    "Keep the queue full", dj.fill, { Together.setDj(dj.copy(fill = it)) },
+                    summary = "When a song or less is left, the DJ puts in ten more, going by what played last — instead of the automatic radio",
+                    icon = ImageVector.vectorResource(AppIcons.QueueMusic),
+                )
             }
         } else {
             val playNow by Together.picksPlayNow.collectAsState()
@@ -2850,43 +2857,32 @@ private fun RoomSettings(r: Together.Room, modifier: Modifier = Modifier) {
  * sticker and GIF then travels by the house's own wire first, before the
  * public hosts. Empty takes it back to the public ones.
  */
+/**
+ * The jam by the house's tunnel (see [Together.jamTunnel]): a switch next to
+ * the music proxy's settings. It uses the proxy's own link and token, so
+ * there's a switch only — no address to repeat. The host's switch is the one
+ * that counts: a guest follows wherever the host is.
+ */
 @Composable
-fun OwnRelayCard() {
-    val context = LocalContext.current
-    var url by remember { mutableStateOf(Together.ownRelay ?: "") }
+fun JamTunnelCard() {
+    val playback by AppSettings.playback.collectAsState()
+    val on = remember { mutableStateOf(Together.jamTunnel()) }
+    val hasLink = playback.audioRelayUrl.isNotBlank()
     Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp).roomCard().padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(ImageVector.vectorResource(AppIcons.Dns), null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+            Icon(ImageVector.vectorResource(AppIcons.Podcasts), null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
             Spacer(Modifier.width(8.dp))
-            Text("A relay of your own", style = MaterialTheme.typography.bodyLarge)
+            Text("The jam by your tunnel", style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+            Switch(checked = on.value && hasLink, enabled = hasLink, onCheckedChange = { on.value = it; Together.setJamTunnel(it) })
         }
         Spacer(Modifier.height(4.dp))
         Text(
-            "Rooms travel through public relays, which limit how much a phone may say and sometimes refuse it. A relay run on your own server (see SERVIDOR-DEBIAN.md in the project) has no such limits: write its address here and every room uses it first. Leave empty for the public ones.",
+            if (!hasLink) "Set the music proxy's address first: the jam uses the same link and token."
+            else if (on.value) "Rooms you host travel through your server instead of the public relays. Guests follow the host automatically, whichever their switch says."
+            else "Off: rooms use the public relays. Turn it on to send rooms through your server (fewer battery-draining connections, no one else's limits).",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        Spacer(Modifier.height(10.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            BasicTextField(
-                url, { url = it }, singleLine = true,
-                textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
-                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                modifier = Modifier.weight(1f).height(ISLAND_ROW)
-                    .background(MaterialTheme.colorScheme.surfaceContainerHighest, CircleShape),
-                decorationBox = { field ->
-                    Box(Modifier.padding(horizontal = 18.dp), contentAlignment = Alignment.CenterStart) {
-                        if (url.isEmpty()) Text("wss://relay.yourserver.com", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        field()
-                    }
-                },
-            )
-            Spacer(Modifier.width(8.dp))
-            Button(
-                onClick = { Together.chooseOwnRelay(url.ifBlank { null }); url = Together.ownRelay ?: "" },
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-            ) { Text("Save") }
-        }
     }
 }
 

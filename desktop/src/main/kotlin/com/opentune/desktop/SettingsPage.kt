@@ -429,6 +429,19 @@ private fun MusicProxySection() {
             choices = listOf("low", "med", "high"), selected = playback.audioRelayQuality,
             label = { it.uppercase() },
         ) { q -> AppSettings.updatePlayback { it.copy(audioRelayQuality = q) }; Streams.clearCache() }
+        // The jam uses the same link and token (see Together.tunnelRelay); the host's switch is the one that counts.
+        var tunnel by remember { mutableStateOf(com.opentune.data.together.Together.jamTunnel()) }
+        val hasLink = playback.audioRelayUrl.isNotBlank()
+        ToggleRow(
+            "The jam by your tunnel",
+            when {
+                !hasLink -> "Set the server address first: the jam uses the same link and token."
+                tunnel -> "Rooms you host travel through your server instead of the public relays. Guests follow the host, whichever their switch says."
+                else -> "Off: rooms use the public relays. On sends them through your server — fewer connections, no one else's limits."
+            },
+            tunnel && hasLink, { tunnel = it; com.opentune.data.together.Together.setJamTunnel(it) },
+            enabled = hasLink,
+        )
     }
 }
 
@@ -1093,20 +1106,6 @@ private fun ListenTogetherSection() {
                 weight = com.opentune.data.together.JamLog.weight()
             },
             role = Role.Button,
-        )
-    }
-    // The house's own relay (see SERVIDOR-DEBIAN.md): no public limits on what a room may say.
-    var relay by remember { mutableStateOf(com.opentune.data.together.Together.ownRelay ?: "") }
-    Section(
-        "A relay of your own",
-        footer = "Rooms travel through public relays, which limit how much a device may say and sometimes refuse it — that is a room losing its host. A relay on your own server has no such limits: every room uses it first, the public ones only as backup.",
-    ) {
-        FieldRow(
-            "Relay address",
-            relay,
-            { url -> relay = url; com.opentune.data.together.Together.chooseOwnRelay(url.ifBlank { null }) },
-            placeholder = "wss://relay.yourserver.com",
-            detail = "Like wss://relay.yourserver.com — empty and only the public relays are used. Takes effect in the next room.",
         )
     }
 }

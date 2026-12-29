@@ -1,6 +1,8 @@
 package com.opentune.data.together
 
 import android.content.Context
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import com.opentune.data.settings.AppSettings
 import androidx.core.content.edit
 import com.opentune.data.model.Song
 import com.opentune.playback.PlayerConnection
@@ -60,14 +62,86 @@ object Together {
     )
 
     /**
-     * The house's own relay (see SERVIDOR-DEBIAN.md): a Nostr relay run on
-     * the Debian server, with no one else's rate limits. When set, every
-     * relay connection tries it first, and publishing rests on it first.
+     * The jam by the house's tunnel (see SERVIDOR-DEBIAN.md): the room travels
+     * by the Debian's own relay instead of the public ones. The host's choice
+     * is the room's: a guest follows whichever the host uses (see
+     * [watchTransport]), so this switch matters when hosting.
      */
-    @Volatile var ownRelay: String? = null
+    fun jamTunnel(): Boolean = prefs?.getBoolean("jam_tunnel", false) ?: false
 
-    /** The relays a room uses: the house's own first, then the public ones, each once. */
-    fun relayUrls(): List<String> = (listOfNotNull(ownRelay?.trim()?.takeIf { it.startsWith("ws://") || it.startsWith("wss://") }) + RELAYS).distinct()
+    fun setJamTunnel(on: Boolean) {
+        prefs?.edit { putBoolean("jam_tunnel", on) }
+        JamLog.event("relay", if (on) "the jam will travel by the house's tunnel" else "the jam will travel by the public relays")
+    }
+
+    /**
+     * The tunnel's relay: the music proxy's address and token (the same link
+     * the songs go through), with the relay's own path —
+     * `wss://<the proxy's address>/relay?token=<the token>`. Null when no
+     * proxy address is set, which is all a tunnel needs.
+     */
+    fun tunnelRelay(): String? {
+        val base = AppSettings.playback.value.audioRelayUrl.trim().trimEnd('/')
+        if (base.isEmpty()) return null
+        val url = base.toHttpUrlOrNull() ?: return null
+        return url.newBuilder().scheme(if (url.scheme == "http") "ws" else "wss").encodedPath("/").addPathSegment("relay")
+            .apply { AppSettings.playback.value.audioRelayToken.trim().takeIf { it.isNotEmpty() }?.let { setQueryParameter("token", it) } }
+            .build().toString()
+    }
+
+    /** The relays a room uses: the tunnel's one, or the public ones. */
+    fun relayUrls(tunnel: Boolean): List<String> = if (tunnel) listOfNotNull(tunnelRelay()) else RELAYS
+
+    /** Which way the guest in this room should try: the house's setting, unless the host was found to use the other (see [watchTransport]). */
+    private var forceTunnel: Boolean? = null
+    /** The ways already tried for the room being joined, so a host that isn't there isn't chased forever. */
+    private val triedTunnel = HashSet<Boolean>()
+
+    /**
+     * The room follows the host: a guest that hears no host where it looked
+     * tries the other way once, and a guest whose host goes silent for good
+     * does too. Only one way is ever connected at a time — the battery
+     * cost of both is what the tunnel exists to avoid.
+     */
+    private fun watchTransport(code: RoomCode, name: String, tunnel: Boolean) {
+        val other = !tunnel
+        if (!otherAvailable(other)) return
+        main.launch {
+            kotlinx.coroutines.delay(12_000)
+            var r = _room.value ?: return@launch
+            if (r.code != code) return@launch
+            if (r.phase != Phase.Live && r.phase != Phase.Waiting && other !in triedTunnel) {
+                JamLog.event("relay", "no host where this phone looked (${transportName(tunnel)}): trying ${transportName(other)}")
+                switchTransport(code, name, other)
+                return@launch
+            }
+            var lostSince = 0L
+            while (true) {
+                kotlinx.coroutines.delay(5_000)
+                r = _room.value ?: return@launch
+                if (r.code != code) return@launch
+                if (r.phase == Phase.LostHost) {
+                    val now = System.currentTimeMillis()
+                    if (lostSince == 0L) lostSince = now
+                    if (now - lostSince > 40_000 && other !in triedTunnel) {
+                        JamLog.event("relay", "the host went silent on ${transportName(tunnel)}: trying ${transportName(other)}")
+                        switchTransport(code, name, other)
+                        return@launch
+                    }
+                } else lostSince = 0L
+            }
+        }
+    }
+
+    private fun switchTransport(code: RoomCode, name: String, tunnel: Boolean) {
+        triedTunnel += tunnel
+        forceTunnel = tunnel
+        start(code, name, hosting = false)
+    }
+
+    private fun otherAvailable(tunnel: Boolean) = !tunnel || tunnelRelay() != null
+
+    private fun transportName(tunnel: Boolean) = if (tunnel) "the house's tunnel" else "the public relays"
 
     enum class Phase { Connecting, FindingHost, Waiting, Live, LostHost, Ended }
 
@@ -186,7 +260,6 @@ object Together {
         // The house's own upload server, if the settings gave one (see
         // [GifLinks.ownHost] and SERVIDOR-DEBIAN.md).
         GifLinks.loadOwnHost(context)
-        ownRelay = prefs?.getString("own_relay", null)
         _picksPlayNow.value = prefs?.getBoolean("picks_play_now", false) ?: false
         _talkMuted.value = prefs?.getBoolean("talk_muted", false) ?: false
         _talkVolume.value = prefs?.getFloat("talk_volume", 1f) ?: 1f
@@ -232,6 +305,7 @@ object Together {
             on = prefs?.getBoolean("dj_on", false) ?: false,
             queue = prefs?.getBoolean("dj_queue", true) ?: true,
             song = prefs?.getBoolean("dj_song", true) ?: true,
+            fill = prefs?.getBoolean("dj_fill", true) ?: true,
         )
 
     /** The host's DJ settings: kept, and said to the room at once (see [RoomSession.setDj]). */
@@ -240,18 +314,10 @@ object Together {
             putBoolean("dj_on", settings.on)
             putBoolean("dj_queue", settings.queue)
             putBoolean("dj_song", settings.song)
+            putBoolean("dj_fill", settings.fill)
         }
         session?.setDj(settings)
     }
-
-    /** Remembers [url] as the house's own relay (see [ownRelay]); blank clears it. Takes effect in the next room. */
-    fun chooseOwnRelay(url: String?) {
-        ownRelay = url?.trim()?.takeIf { it.startsWith("ws://") || it.startsWith("wss://") }
-        prefs?.edit { putString("own_relay", ownRelay) }
-        JamLog.event("relay", if (ownRelay == null) "the house's own relay was cleared" else "the house's own relay is $ownRelay")
-    }
-
-    // ---- voice ----
 
     private val voicePlayer by lazy { appContext?.let { VoicePlayer(it).apply { onPlaying = { id -> _playingClip.value = id } } } }
     private val _playingClip = MutableStateFlow<String?>(null)
@@ -441,6 +507,7 @@ object Together {
     fun join(code: RoomCode, name: String) {
         if (session?.code == code && _room.value?.phase != Phase.Ended) return
         leave()
+        forceTunnel = null
         start(code, name, hosting = false)
     }
 
@@ -465,7 +532,13 @@ object Together {
             put("since", System.currentTimeMillis() / 1000 - 10)
         }
         val talk = TalkSink { id, _, cfg, frames, done -> if (!_talkMuted.value) voicePlayer?.talk(id, cfg, frames, done) }
-        session = RoomSession(code, clean, hosting, p, RelayPool(relayUrls(), filter).also { it.ownRelay = ownRelay }, _room, ::notice, main, askToJoin, talk, chatLog = RoomChatLog(appContext!!, code.tag)).also { it.start(); if (hosting) it.setDj(dj) }
+        // The host's way is the room's: it uses what its own settings say. A guest starts
+        // with its own and follows the host (see [watchTransport]).
+        val tunnel = if (hosting) { triedTunnel.clear(); jamTunnel() } else (forceTunnel ?: jamTunnel()).also { triedTunnel += it }
+        val urls = relayUrls(tunnel)
+        JamLog.event("relay", "the room travels by ${transportName(tunnel)}${if (urls.isEmpty()) " — no tunnel address is set, so the public relays stand in" else ""}")
+        session = RoomSession(code, clean, hosting, p, RelayPool(if (urls.isEmpty()) RELAYS else urls, listOf(filter), if (tunnel) 1 else RelayPool.PUBLISH_TO), _room, ::notice, main, askToJoin, talk, chatLog = RoomChatLog(appContext!!, code.tag)).also { it.start(); if (hosting) it.setDj(dj) }
+        if (!hosting) watchTransport(code, clean, tunnel)
     }
 
     /** A room still worth rejoining, if it was left under a quarter of an hour ago (and isn't over): joins again. */

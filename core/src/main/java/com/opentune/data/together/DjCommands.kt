@@ -15,6 +15,8 @@ data class DjSettings(
     val queue: Boolean = true,
     /** `/cancion` — anyone may ask for one song, by name or by a piece of its lyrics. */
     val song: Boolean = true,
+    /** The queue keeps itself full: when a song or less is left, the DJ puts more in, going by what played last. */
+    val fill: Boolean = true,
 )
 
 /**

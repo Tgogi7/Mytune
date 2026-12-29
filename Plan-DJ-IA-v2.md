@@ -1,8 +1,10 @@
 # Plan del DJ — versión 2 (borrador para aprobar)
 
-Mytune · salas de música compartida · 29 de diciembre de 2026
-Corrige y reemplaza al "Plan del DJ con IA" v1 según lo que el anfitrión del
-proyecto decidió tras leerlo.
+Mytune · salas de música compartida · 29 de diciembre de 2026 (actualizado tras tus respuestas)
+Corrige y reemplaza al "Plan del DJ con IA" v1. Decisiones tomadas: el DJ se
+llama **DJ Nep**, **no habla por voz** y **no participa en la conversación**.
+El DJ sin IA (gratis, siempre disponible) queda terminado en esta ronda; la
+parte de la IA tiene su propio plan en `Plan-DJ-IA-v3.md`.
 
 ## 1. Qué cambia respecto al plan anterior
 
@@ -14,6 +16,8 @@ proyecto decidió tras leerlo.
 | Todo el chat ve las peticiones | Un comando válido **no se envía a los demás**: se resuelve en el teléfono o va solo al anfitrión. Un comando que no existe (`/hola`) se manda como texto normal. |
 | La IA elige canciones con su propio conocimiento (corta hasta 2023, sin internet) | **La IA nunca necesita conocer canciones**: la app le entrega candidatos vivos del catálogo de YouTube Music (búsqueda, radio, historial) y la IA solo elige, confirma y redacta. |
 | El DJ "encadena con fundidos" | Fuera de esta versión: es una función del reproductor, no del DJ. |
+| El DJ habla con voz sintetizada | **Fuera**: no se necesita; se busca música, no con quién hablar. |
+| Un solo interruptor para la cola automática | **"Mantener la cola llena"**: cuando queda una canción o menos, DJ Nep pone diez más según lo último que sonó, en vez de la radio automática. |
 
 ## 2. Quién decide qué
 
@@ -96,6 +100,9 @@ la fase 1 y es, por sí solo, un DJ útil.
 
 ### Nivel 1 — IA que elige y redacta (opcional, con presupuesto)
 
+> Detallado, con proveedores (LM Studio, Ollama, Gemini, Groq, OpenRouter),
+> presupuesto e integración, en **`Plan-DJ-IA-v3.md`**. Resumen a continuación.
+
 La IA no busca música: recibe **una lista de 30 candidatos** (título, artista,
 de dónde salieron) más la petición, y hace tres cosas: ordenar la lista,
 redactar dos o tres frases cortas y responder preguntas de confirmación.
@@ -157,32 +164,32 @@ enviar el chat completo a un tercero. El plan v1 apuntaba ahí; este no.
 | --- | --- | --- | --- |
 | **1. DJ de reglas** | `DjBrain` con búsqueda + filtros + orden; `/cola` y `/cancion`; confirmación por opciones; la radio automática se apaga con el DJ encendido y el aviso de "cola vacía" cuenta lo del DJ. Android y PC. | 3–4 | Una sala real: alguien pide `/cola 10 …` y las canciones entran con etiqueta DJ, al final |
 | **2. Interfaz** | Avatar y color del DJ en el chat; la tarjeta del DJ con las opciones; el historial de peticiones; el tope por persona. | 2 | El DJ se ve como uno más, con su estilo |
-| **3. Voz (opcional)** | Las líneas del DJ se sintetizan con la voz del sistema del anfitrión y van por el conducto de voz que ya existe. Sin servidor de voz. | 2 | El DJ "habla" con la música baja |
-| **4. IA de redacción (opcional)** | Proveedor del teléfono → clave del anfitrión → reglas. Presupuesto mensual visible. | 3 | El DJ redacta con ingenio; si no hay IA, nadie lo echa de menos |
+| **3. IA de redacción (opcional)** | Ver `Plan-DJ-IA-v3.md`: un solo cliente para todos los proveedores, envoltura sobre el DJ de reglas, presupuesto por sala. | 3–6 | El DJ redacta con ingenio; si no hay IA, nadie lo echa de menos |
 
 Cada fase termina con una APK + PC compilados y probados en una sala real de
 dos teléfonos, con la app anterior en uno de ellos (compatibilidad).
 
-## 8. Lo que ya está hecho en esta ronda
+## 8. Lo que ya está hecho (ronda del 29/12)
 
-- Protocolo: `state.dj`, `djreq`, `djsay` (compatibles hacia atrás).
-- Lectura de comandos `/` y `@` solo al inicio, nombres en español e inglés,
-  `/hola` se manda como texto normal.
-- Tarjeta "El DJ" en los ajustes de la sala (anfitrión) en Android y PC.
-- Lista de comandos habilitados encima del campo de escribir cuando el
-  mensaje empieza por `/` o `@`.
-- Las líneas del DJ entran bajo «DJ»; las canciones que añada entrarán con
-  etiqueta "DJ" al final de la cola (`djAdd`).
-- Un `/cola` o `/cancion` llega al anfitrión y este responde, por ahora, que
-  la elección de canciones aún no está conectada: **es el siguiente paso
-  (fase 1)**.
+- **DJ Nep funciona sin IA**: `/cola N …` busca en el catálogo, evita lo que
+  la sala ya puso, intercala artistas y añade con la etiqueta "DJ Nep" al
+  final de la cola; `/cancion …` añade la canción si es clara o responde solo
+  al que pidió con opciones numeradas (`/cancion 2`); con "Mantener la cola
+  llena" encendido, rellena solo cuando queda una canción o menos.
+- Comandos `/` y `@` solo al inicio; `/hola` se manda como texto normal; los
+  comandos válidos no llegan a los demás; la lista de comandos aparece
+  encima del campo de escribir.
+- Tarjeta "El DJ" en los ajustes de la sala (anfitrión), Android y PC: DJ,
+  colas por comando, una canción por comando, mantener la cola llena.
+- Las líneas del DJ entran bajo «DJ Nep».
+- Un test de la sala (anfitrión + invitado en memoria) comprueba el camino
+  completo: el comando sale del invitado, no aparece como chat, las
+  canciones entran con la etiqueta y la respuesta vuelve.
 
-## 9. Decisiones que faltan (tuyas)
+## 9. Decisiones tomadas
 
-1. ¿El DJ de reglas (fase 1) te basta para empezar, o quieres la IA de
-   redacción desde el principio?
-2. Si el anfitrión es el PC, ¿te parece bien ofrecer Ollama como opción local
-   (nada sale de tu casa)?
-3. ¿Participar en la conversación: lo dejamos como interruptor apagado, o
-   directamente fuera?
-4. ¿El nombre visible es «DJ» o quieres otro («Nep», por ejemplo)?
+1. El DJ de reglas queda listo y siempre encendible; la IA vendrá después
+   (`Plan-DJ-IA-v3.md`).
+2. Soporte para varios proveedores: LM Studio, Ollama, Gemini, Groq, OpenRouter.
+3. Participar en la conversación: fuera por ahora.
+4. Nombre: **DJ Nep**.

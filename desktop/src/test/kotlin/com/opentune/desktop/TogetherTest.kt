@@ -225,4 +225,80 @@ class TogetherTest {
         waitFor("the desktop is alone again") { hostState.value!!.members.size == 1 }
         onThread { host.stop(saying = true) }
     }
+
+    /** The DJ without AI: a command from a guest reaches the host, the songs go in under DJ Nep's name, and the answer comes back. */
+    @Test fun djNepTakesCommandsFromTheChat() = runBlocking {
+        val hub = Hub()
+        val code = RoomCode.generate()
+        val hostPlayer = PhonePlayer()
+        val phone = PhonePlayer()
+        onThread { hostPlayer.playAll(listOf(song(1)), 0, false, null, 0) }
+        val hostState = MutableStateFlow<Together.Room?>(Together.Room(code, true, "Asha"))
+        val guestState = MutableStateFlow<Together.Room?>(Together.Room(code, false, "Ravi"))
+        lateinit var host: RoomSession
+        lateinit var guest: RoomSession
+        // A catalogue that answers every search with the same five songs and has no radio.
+        val catalog = (11..15).map(::song)
+        onThread {
+            host = RoomSession(
+                code, "Asha", true, hostPlayer, hub.transport(), hostState, {}, scope, askToJoin = false,
+                djBrainFactory = { room ->
+                    com.opentune.data.together.DjNep(
+                        known = { emptySet() }, recent = { listOf(song(1)) },
+                        add = room::djAdd, say = room::djLine,
+                        ask = { to, text, options -> room.djPrivate(to, text, kind = "confirm", options = options) },
+                        lookup = { _, limit -> catalog.take(limit) }, after = { _, _ -> emptyList() },
+                    )
+                },
+            ).also { it.start() }
+            guest = RoomSession(code, "Ravi", false, phone, hub.transport(), guestState, {}, scope, askToJoin = false).also { it.start() }
+        }
+        waitFor("the phone is in") { guestState.value!!.phase == Together.Phase.Live }
+        onThread { host.setDj(com.opentune.data.together.DjSettings(on = true)) }
+        waitFor("the phone knows the DJ is on") { guestState.value!!.dj?.on == true }
+
+        // A word that isn't a command is a chat line, sent to everyone as written.
+        onThread { guest.say("/hola") }
+        waitFor("the host reads /hola as plain text") { hostState.value!!.chat.any { it.name == "Ravi" && it.text == "/hola" } }
+
+        // A queue: three songs, under DJ Nep's name, and the DJ says so to the room.
+        val before = hostPlayer.queue.value.size
+        onThread { guest.say("/cola 3 reggaeton para bailar") }
+        waitFor("three songs in the host's queue") { hostPlayer.queue.value.size == before + 3 }
+        waitFor("they are DJ Nep's") { hostState.value!!.queue.takeLast(3).all { it.by == "DJ Nep" } }
+        waitFor("the phone sees the queue as DJ Nep's") { guestState.value!!.queue.takeLast(3).all { it.by == "DJ Nep" } }
+        waitFor("the phone sees its own ask") { guestState.value!!.chat.any { it.mine && it.text.contains("3") && it.text.contains("reggaeton") } }
+        waitFor("the host sees the DJ's line") { hostState.value!!.chat.any { it.dj && it.name == "DJ Nep" } }
+        waitFor("the phone sees the DJ's line") { guestState.value!!.chat.any { it.dj && it.name == "DJ Nep" } }
+        assertTrue("the ask went to the host only, never to the room as chat", hostState.value!!.chat.none { it.name == "Ravi" && it.text.contains("reggaeton") })
+
+        // One song with a name no title matches: offered back as options, picked by number.
+        val beforeOne = hostPlayer.queue.value.size
+        onThread { guest.say("/cancion zzz") }
+        waitFor("the phone is offered choices") { guestState.value!!.chat.any { it.dj && it.text.contains("/cancion") } }
+        onThread { guest.say("/cancion 2") }
+        waitFor("one song in") { hostPlayer.queue.value.size == beforeOne + 1 }
+        waitFor("the phone is told which") { guestState.value!!.chat.any { it.dj && it.text.contains("Song 12") } }
+
+        // Help stays on the phone; nothing reaches the host.
+        val hostLines = hostState.value!!.chat.size
+        onThread { guest.say("/ayuda") }
+        waitFor("the phone is told what it can ask") { guestState.value!!.chat.any { it.system && it.text.contains("/cola") } }
+        delay(300)
+        assertEquals("help is local", hostLines, hostState.value!!.chat.size)
+        onThread { host.stop(saying = true) }
+    }
+
+    @Test fun commandsAreReadOnlyAtTheStart() {
+        val on = com.opentune.data.together.DjSettings(on = true)
+        assertTrue(com.opentune.data.together.DjCommands.parse("hola /cola", on, false) is com.opentune.data.together.DjCommands.Parsed.Plain)
+        assertTrue(com.opentune.data.together.DjCommands.parse("/hola", on, false) is com.opentune.data.together.DjCommands.Parsed.Plain)
+        val q = com.opentune.data.together.DjCommands.parse("/cola 10 reggaeton", on, false) as com.opentune.data.together.DjCommands.Parsed.Request
+        assertEquals("queue", q.action); assertEquals(10, q.count); assertEquals("reggaeton", q.text)
+        val s = com.opentune.data.together.DjCommands.parse("@cancion despacito", on, false) as com.opentune.data.together.DjCommands.Parsed.Request
+        assertEquals("song", s.action); assertEquals("despacito", s.text)
+        assertTrue(com.opentune.data.together.DjCommands.parse("/ayuda", on, false) is com.opentune.data.together.DjCommands.Parsed.Local)
+        // With the DJ off, a command answers here and goes nowhere.
+        assertTrue(com.opentune.data.together.DjCommands.parse("/cola 5 x", com.opentune.data.together.DjSettings(on = false), false) is com.opentune.data.together.DjCommands.Parsed.Local)
+    }
 }
