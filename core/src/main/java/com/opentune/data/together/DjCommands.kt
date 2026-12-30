@@ -45,8 +45,8 @@ object DjCommands {
     fun enabled(dj: DjSettings?): List<Pair<String, String>> {
         if (dj == null || !dj.on) return emptyList()
         return buildList {
-            if (dj.queue) add("/cola <n> <estilo, artistas, ánimo…>" to Tr.t("asks the DJ for a queue of songs"))
-            if (dj.song) add("/cancion <nombre o un pedazo de la letra>" to Tr.t("asks the DJ for one song, which it confirms before playing"))
+            if (dj.queue) add("/cola <n> <qué> [@@artistas] [@género]" to Tr.t("asks the DJ for a queue of songs: the best match first, then what plays along with it"))
+            if (dj.song) add("/cancion <nombre o un pedazo de la letra> [@@artista]" to Tr.t("asks the DJ for one song, which it confirms before playing"))
         }
     }
 
@@ -83,7 +83,11 @@ object DjCommands {
                 if (hosting) Tr.t("Turn it on in the room's settings to let people ask it for music") else Tr.t("Only the host can turn it on"),
             )
         }
-        return listOf(Tr.t("What you can ask the DJ")) + list.map { (cmd, what) -> "$cmd — $what" }
+        return listOf(Tr.t("What you can ask the DJ")) + list.map { (cmd, what) -> "$cmd — $what" } +
+            listOf(
+                Tr.t("Mark what you mean: @@ the artists, @ the genre, # anything else — /cola 10 @@ozuna @reggaeton."),
+                Tr.t("A queue can also go /cola 10 azar (the DJ's own pick) or /cola 10 como esta (from what's playing)."),
+            )
     }
 
     private fun queue(rest: String, dj: DjSettings?, hosting: Boolean): Parsed {
@@ -91,14 +95,59 @@ object DjCommands {
         val count = rest.substringBefore(' ').toIntOrNull()?.coerceIn(1, 100)
         val what = if (count != null) rest.substringAfter(' ', "").trim() else rest
         if (count == null || what.isEmpty()) {
-            return Parsed.Local(listOf(Tr.t("Ask like this: /queue 10 reggaeton to dance to — how many songs, then what they should be like")))
+            return Parsed.Local(listOf(Tr.t("Ask like this: /queue 10 reggaeton to dance to — how many songs, then what they should be like. @@ for artists, @ for a genre")))
         }
         return Parsed.Request("queue", what, count)
     }
 
     private fun song(rest: String, dj: DjSettings?, hosting: Boolean): Parsed {
         if (!allowed(dj, hosting) { it.song }) return Parsed.Local(help(dj, hosting))
-        if (rest.isEmpty()) return Parsed.Local(listOf(Tr.t("Ask like this: /song despacito, or a piece of the lyric: /song quiero respirar tu cuello")))
+        if (rest.isEmpty()) return Parsed.Local(listOf(Tr.t("Ask like this: /song despacito, or a piece of the lyric: /song quiero respirar tu cuello. Add @@artist when the name alone isn't enough")))
         return Parsed.Request("song", rest, 1)
     }
+}
+
+/**
+ * What an ask to the DJ is made of, once its markers are read: the free
+ * words ([what], a song's name or a piece of its lyric or a mood), the
+ * artists wanted ([artists] — empty is any), the genre or style ([genre]),
+ * anything else worth taking into account ([extra]), and the ask's own
+ * special [mode] when there is one: "random" (the DJ's own pick) or "like"
+ * (from what's playing).
+ */
+internal data class DjAsk(
+    val what: String,
+    val artists: List<String>,
+    val genre: String,
+    val extra: String,
+    val mode: String = "auto",
+)
+
+/**
+ * Reads an ask's words apart: a marker at the start of a word (`@@artist`,
+ * `@genre`, `#anything`) hands the rest of the words after it to that part
+ * of the ask, until the next marker. Before the first marker, the words are
+ * the ask's own — a name, a piece of a lyric, a mood. Words already inside
+ * a marker are left alone, so "que @" isn't read as a genre marker.
+ */
+internal fun parseAsk(text: String): DjAsk {
+    val words = text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+    var what = ArrayList<String>()
+    var artist = ArrayList<String>()
+    var genre = ArrayList<String>()
+    var extra = ArrayList<String>()
+    var where: Int = 0 // 0 what, 1 artists, 2 genre, 3 extra
+    for (w in words) when {
+        w.startsWith("@@") -> { where = 1; if (w.length > 2) artist.add(w.substring(2)) }
+        w.length > 1 && w.startsWith("@") -> { where = 2; genre.add(w.substring(1)) }
+        w.length > 1 && w.startsWith("#") -> { where = 3; extra.add(w.substring(1)) }
+        else -> when (where) { 1 -> artist.add(w); 2 -> genre.add(w); 3 -> extra.add(w); else -> what.add(w) }
+    }
+    val free = what.joinToString(" ").trim()
+    val mode = when (free.lowercase().replace("é", "e").replace("á", "a")) {
+        "azar", "random", "suerte", "lo que sea", "sorprendeme", "sorpréndeme" -> "random"
+        "como esta", "como suena", "como esta suena", "like this", "de esta", "como la actual", "parecida a esta" -> "like"
+        else -> "auto"
+    }
+    return DjAsk(free, artist.joinToString(" ").split(Regex("[,;]|\\sy\\s")).map { it.trim() }.filter { it.isNotEmpty() }, genre.joinToString(" ").trim(), extra.joinToString(" ").trim(), mode)
 }

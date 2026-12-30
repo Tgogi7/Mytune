@@ -403,6 +403,7 @@ private fun PlaybackSection() {
  * The house's own music proxy (see SERVIDOR-DEBIAN.md): a Debian server that fetches the song
  * and hands it on, for a network that blocks YouTube's own — a VPN that won't carry the sound.
  * With the address empty, the audio goes to YouTube itself, as it always did.
+ * It is for the sound alone: the jam has its own server's settings (see [JamServerSection]).
  */
 @Composable
 private fun MusicProxySection() {
@@ -429,19 +430,6 @@ private fun MusicProxySection() {
             choices = listOf("low", "med", "high"), selected = playback.audioRelayQuality,
             label = { it.uppercase() },
         ) { q -> AppSettings.updatePlayback { it.copy(audioRelayQuality = q) }; Streams.clearCache() }
-        // The jam uses the same link and token (see Together.tunnelRelay); the host's switch is the one that counts.
-        var tunnel by remember { mutableStateOf(com.opentune.data.together.Together.jamTunnel()) }
-        val hasLink = playback.audioRelayUrl.isNotBlank()
-        ToggleRow(
-            "The jam by your tunnel",
-            when {
-                !hasLink -> "Set the server address first: the jam uses the same link and token."
-                tunnel -> "Rooms you host travel through your server instead of the public relays. Guests follow the host, whichever their switch says."
-                else -> "Off: rooms use the public relays. On sends them through your server — fewer connections, no one else's limits."
-            },
-            tunnel && hasLink, { tunnel = it; com.opentune.data.together.Together.setJamTunnel(it) },
-            enabled = hasLink,
-        )
     }
 }
 
@@ -1054,7 +1042,49 @@ private fun OutputDeviceRow() {
 private val SOCIAL_NAMES = mapOf("x" to "X", "instagram" to "Instagram", "youtube" to "YouTube", "telegram" to "Telegram", "reddit" to "Reddit")
 
 /**
- * The Listen together pane: the jam's own log, the black box that writes down everything
+ * The jam's own server (see SERVIDOR-DEBIAN.md): the house's tunnel the rooms travel by, with
+ * its address and token — kept apart from the music proxy's, which is for the sound alone.
+ */
+@Composable
+private fun JamServerSection() {
+    val url = remember { mutableStateOf(com.opentune.data.together.Together.jamUrl()) }
+    val token = remember { mutableStateOf(com.opentune.data.together.Together.jamToken()) }
+    var tunnel by remember { mutableStateOf(com.opentune.data.together.Together.jamTunnel()) }
+    val hasLink = url.value.isNotBlank()
+    val save = { com.opentune.data.together.Together.setJamServer(url.value, token.value) }
+    Section(
+        "The jam by your tunnel",
+        footer = "Your Debian's own relay, reached through a Cloudflare tunnel, carries the rooms you host instead of the public relays: fewer connections, no one else's limits. The address changes each time the tunnel restarts. The music proxy's address is a different thing and isn't used here.",
+    ) {
+        FieldRow(
+            "Server address",
+            url.value,
+            { url.value = it; save() },
+            placeholder = "https://abc.trycloudflare.com",
+            detail = "The tunnel's address, like https://abc.trycloudflare.com. Empty: rooms use the public relays.",
+        )
+        FieldRow(
+            "Token",
+            token.value,
+            { token.value = it; save() },
+            placeholder = "None",
+            detail = "The word your relay asks for, if it asks for one.",
+            secret = true,
+        )
+        ToggleRow(
+            "The jam by your tunnel",
+            when {
+                tunnel && !hasLink -> "On, but no address is set: rooms use the public relays until there is one."
+                tunnel -> "Rooms you host travel through your server instead of the public relays. Guests follow the host, whichever their switch says."
+                else -> "Off: rooms use the public relays."
+            },
+            tunnel, { tunnel = it; com.opentune.data.together.Together.setJamTunnel(it) },
+        )
+    }
+}
+
+/**
+ * The Listen together pane: the jam's own server's settings, the jam's own log, the black box that writes down everything
  * that happens inside a room — what was sent and what came back, which relay carried what,
  * a message that couldn't be opened — so a problem, even one from hours back, is read back
  * instead of guessed at (see [com.opentune.data.together.JamLog]).
@@ -1067,8 +1097,12 @@ private val SOCIAL_NAMES = mapOf("x" to "X", "instagram" to "Instagram", "youtub
 private fun ListenTogetherSection() {
     var weight by remember { mutableStateOf(com.opentune.data.together.JamLog.weight()) }
     val scope = rememberCoroutineScope()
-    Section(
-        "The jam's own log",
+    // Two cards under one name: they have to be stacked by hand, the pane
+    // itself lays groups out, not what a group holds inside it (see Playback's).
+    androidx.compose.foundation.layout.Column {
+        JamServerSection()
+        Section(
+            "The jam's own log",
         footer = "Everything a room did, as it happened: joining and leaving, chat and voice, the queue's changes, the relays that carried it, and whatever went wrong. Written with no limit on the computer; emptying it can't be undone.",
     ) {
         SettingRow(
@@ -1107,5 +1141,6 @@ private fun ListenTogetherSection() {
             },
             role = Role.Button,
         )
+    }
     }
 }

@@ -228,7 +228,14 @@ fun SettingsScreen(
         ) {
             if (page != null) {
                 item { PageHeader(com.opentune.ui.theme.tr(page.title), onBack = { openKey = null }) }
-                placed.filter { it.category == page && it.entry.title !in MAIN_PAGE_ONLY }.groupBy { it.group }.forEach { (group, rows) ->
+                // Listen together's page is its cards, whole pieces of their own: not rows
+                // inside a card, as every other setting's page lays its groups.
+                if (page.key == "together") {
+                    placed.filter { it.category == page }.forEach { row ->
+                        item(key = "together:${row.entry.title}") { row.entry.content() }
+                    }
+                }
+                placed.filter { it.category == page && page.key != "together" && it.entry.title !in MAIN_PAGE_ONLY }.groupBy { it.group }.forEach { (group, rows) ->
                     item(key = "label:$group") {
                         when {
                             group in UNLABELLED_GROUPS -> androidx.compose.foundation.layout.Spacer(Modifier.height(12.dp))
@@ -301,14 +308,7 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                     )
                 }
-                // The jam's own black box (see [JamLog]), when there's anything
-                // in it: near the top of the page, where its whole self can be
-                // seen — weight, the file it travels as, and the forgetting.
-                item(key = "jamlog") { com.opentune.ui.together.JamLogCard() }
-                // The house's own upload server, when one runs (see
-                // [GifLinks.ownHost] and SERVIDOR-DEBIAN.md).
-                item(key = "jamtunnel") { com.opentune.ui.together.JamTunnelCard() }
-                item(key = "filehost") { com.opentune.ui.together.FileHostCard() }
+
                 if (q.isNotEmpty()) {
                     val hits = placed.filter {
                         // In English and in the app's language, so a search in either finds it.
@@ -2447,6 +2447,20 @@ private fun settingsSections(    onOpenEqualizer: () -> Unit,
             listOf(
                 Entry("Import a playlist", "spotify youtube music import playlist album link csv exportify transfer migrate") {
                     NavRow("Import a playlist", onOpenSpotify, summary = "From a Spotify or YouTube Music link, or a CSV export", icon = ImageVector.vectorResource(AppIcons.QueueMusic))
+                },
+            ),
+        ),
+        Section(
+            "Listen together",
+            listOf(
+                Entry("Jam server", "jam room tunnel relay server cloudflare url token escuchar juntos sala") {
+                    com.opentune.ui.together.JamTunnelCard()
+                },
+                Entry("Sticker and GIF server", "stickers gifs tenor upload host own server pegatina servidor") {
+                    com.opentune.ui.together.FileHostCard()
+                },
+                Entry("The jam's log", "log black box export jam registro") {
+                    com.opentune.ui.together.JamLogCard()
                 },
             ),
         ),

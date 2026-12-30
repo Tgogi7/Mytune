@@ -178,6 +178,8 @@ class MainActivity : ComponentActivity(), PipHost {
             val song by vm.currentSong.collectAsState()
             val inPip by PictureInPicture.active.collectAsState()
             OpenTuneTheme(theme, artworkSeed = rememberArtworkSeed(song?.thumbnailUrl)) {
+                // If the app closed unexpectedly last time, it's said now, with the report to share.
+                com.opentune.ui.components.CrashNotice()
                 Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     // In the small window only the picture shows; the app is kept just as it was underneath.
                     HeldInPictureInPicture(inPip, inWindow = { isInPictureInPictureMode }) {

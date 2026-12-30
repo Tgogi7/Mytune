@@ -138,6 +138,16 @@ private const val SYNC_TICK_MS = 250L
 private const val SETTLE_MS = 500L
 /** After a guest's own button, how long to wait for the host to catch up before following it again. */
 private const val LOCAL_MS = 1_500L
+/**
+ * How long the host's player must be stuck before the room is told it's paused. A moment's
+ * rebuffer, or the song being reopened as its quality changes, isn't heard by the host — but
+ * said to the room it paused every guest, and they resumed with a cut.
+ */
+internal const val BUFFER_GRACE_MS = 2_000L
+/** A guest seeks only for a gap seen on two checks running, and never sooner than this after the last seek. */
+internal const val SEEK_GAP_MS = 3_000L
+/** How long a guest holds off seeking a gap its own seek couldn't move (see [afterSeekGap]). */
+private const val SEEK_HOLD_MS = 30_000L
 private class Member0(val name: String, var lastSeen: Long)
 
 /** The DJ's name in the chat and on the songs it adds, and the id its lines come under. */
@@ -237,6 +247,17 @@ internal class RoomSession(
     // A guest's own button, done here at once: until the host's state agrees
     // with it (or [LOCAL_MS] passes), states from before it aren't followed.
     private var localUntil = 0L
+    /** Host: since when its player has been buffering (0 when it isn't), see [BUFFER_GRACE_MS]. */
+    private var bufferingSince = 0L
+    private var saidStalled = false
+    // guest
+    /** Checks in a row that found a gap past [DRIFT_MS], see [SEEK_GAP_MS]. */
+    private var gapTicks = 0
+    private var lastSeekAt = 0L
+    /** The gap the last seek of ours left behind, once it settled. A gap a seek doesn't move is chasing a reading, not the song. */
+    private var afterSeekGap: Long? = null
+    /** A seek of ours is settling; the gap it leaves is learned once it has. */
+    private var learningGap = false
 
     fun start() {
         update { it.copy(myId = me) }
@@ -409,6 +430,8 @@ internal class RoomSession(
                 val jumped = sent != null && sent.track != null &&
                     kotlin.math.abs(pos - targetPosition(sent, now, 0)) > 2_000
                 if (jumped || now - lastSentLocal > (if (p.playWhenReady.value) HEARTBEAT_MS else PAUSED_HEARTBEAT_MS)) sendState()
+                // A stall that outlasts the grace is said at once, not at the next heartbeat.
+                lastSent?.let { if (it.track != null && it.playing == p.playWhenReady.value && stalled(now)) sendState() }
                 // What's playing and what's queued is what the DJ knows not to repeat.
                 p.currentSong.value?.videoId?.let { id ->
                     synchronized(djKnown) { djKnown += id; while (djKnown.size > 600) djKnown.remove(djKnown.first()) }
@@ -504,6 +527,13 @@ internal class RoomSession(
         if (!on) requests.entries.toList().forEach { (id, r) -> letIn(id, r.name, System.currentTimeMillis()) }
     }
 
+    /** Whether the host's player has been buffering for longer than [BUFFER_GRACE_MS]; keeps count of since when. */
+    private fun stalled(now: Long): Boolean {
+        if (!player.isBuffering.value) { bufferingSince = 0L; return false }
+        if (bufferingSince == 0L) bufferingSince = now
+        return now - bufferingSince > BUFFER_GRACE_MS
+    }
+
     private fun sendState(full: Boolean = false) {
         val p = player
         val song = p.currentSong.value
@@ -539,7 +569,7 @@ internal class RoomSession(
             host = myName,
             track = track,
             private = song != null && track == null,
-            playing = p.playWhenReady.value && !p.isBuffering.value,
+            playing = p.playWhenReady.value && !stalled(System.currentTimeMillis()),
             pos = p.currentPositionMs(),
             at = System.currentTimeMillis(),
             next = if (same) emptyList() else upcoming,
@@ -554,6 +584,11 @@ internal class RoomSession(
         // Said only when what the room hears changes, so the log follows the
         // music without a line for every two-second heartbeat.
         if (track?.id != before?.track?.id || s.playing != before?.playing) {
+            val buffering = p.playWhenReady.value && !s.playing
+            if (buffering != saidStalled) {
+                saidStalled = buffering
+                JamLog.event("sync", if (buffering) "the host's player has been stuck for over ${BUFFER_GRACE_MS / 1000} s: the room is told it's paused" else "the host's player went on: the room is told it's playing")
+            }
             JamLog.event("room", "host: ${if (s.playing) "playing" else "paused"} ${track?.title ?: "nothing"}")
         }
         update { it.copy(track = track, hostPrivate = s.private, open = open, members = s.members, queue = upcoming, playing = s.playing, posMs = s.pos, posAt = s.at, dj = s.dj) }
@@ -597,7 +632,10 @@ internal class RoomSession(
     fun djPrivate(to: String, text: String, kind: String = "notice", options: List<String> = emptyList()) {
         if (!hosting) return
         send(Msg.DjSay(text.take(2000), to = to, kind = kind, options = options))
-        JamLog.event("dj", "said to ${members[to]?.name ?: "someone"} privately: ${text.take(80)}")
+        // The host asking itself never hears its own message back (its events are skipped),
+        // so its private answer is said on this screen too, choices and all (see [guestHandle]).
+        if (to == me) addChat(ChatLine(DJ_NAME, (text + options.mapIndexed { i, o -> "\n${i + 1}. $o" }.joinToString("")).take(2000), fromId = DJ_ID, id = newLineId(), dj = true))
+        JamLog.event("dj", "said to ${members[to]?.name ?: "someone"} privately: ${text.take(80)}${if (options.isEmpty()) "" else " (${options.size} choices)"}")
     }
 
     private fun hostHandle(from: String, msg: Msg) {
@@ -690,24 +728,33 @@ internal class RoomSession(
                 JamLog.event("read", "${members[from]?.name ?: "someone"} holds ${held.size} of this phone's lines")
             }
             // A command's request: the host's alone, never said to the room (see [DjBrain]).
-            is Msg.DjRequest -> {
-                val who = members[from]?.name ?: "Someone"
-                JamLog.event("dj", who + " asked by command: " + msg.action + (if (msg.count > 1) " x" + msg.count else "") + " '" + msg.text.take(80) + "'")
-                if (!dj.on || (if (msg.action == "queue") !dj.queue else !dj.song)) {
-                    djPrivate(from, com.opentune.i18n.Tr.t("The DJ isn't taking that request in this room"))
-                } else {
-                    // One ask at a time: the catalogue is asked off the main thread, and the answer goes back to the asker.
-                    main.launch {
-                        try { djBrain.ask(from, who, msg) }
-                        catch (e: Exception) {
-                            if (e is kotlinx.coroutines.CancellationException) throw e
-                            JamLog.event("error", "the DJ couldn't answer $who: ${e.javaClass.simpleName}${e.message?.let { " — ${it.take(120)}" } ?: ""}")
-                            djPrivate(from, com.opentune.i18n.Tr.t("The DJ couldn't look that up just now. Try again in a moment."))
-                        }
-                    }
+            is Msg.DjRequest -> handleDjRequest(from, members[from]?.name ?: "Someone", msg)
+            else -> Unit
+        }
+    }
+
+    /**
+     * A command's request for the DJ (see [DjBrain]): from a guest, or from the host itself —
+     * its own messages never come back from the relays (see [start]), so [say] hands its
+     * requests straight here. Answered by the host alone, never said to the room.
+     */
+    private fun handleDjRequest(from: String, who: String, msg: Msg.DjRequest) {
+        JamLog.event("dj", who + " asked by command: " + msg.action + (if (msg.count > 1) " x" + msg.count else "") + " '" + msg.text.take(80) + "'")
+        if (!dj.on || (if (msg.action == "queue") !dj.queue else !dj.song)) {
+            JamLog.event("dj", "the DJ isn't taking '" + msg.action + "' in this room: said so to " + who)
+            djPrivate(from, com.opentune.i18n.Tr.t("The DJ isn't taking that request in this room"))
+        } else {
+            // One ask at a time: the catalogue is asked off the main thread, and the answer goes back to the asker.
+            main.launch {
+                try {
+                    djBrain.ask(from, who, msg)
+                    JamLog.event("dj", "the DJ answered " + who + ": '" + msg.text.take(60) + "'")
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    JamLog.event("error", "the DJ couldn't answer $who: ${e.javaClass.simpleName}${e.message?.let { " — ${it.take(120)}" } ?: ""}")
+                    djPrivate(from, com.opentune.i18n.Tr.t("The DJ couldn't look that up just now. Try again in a moment."))
                 }
             }
-            else -> Unit
         }
     }
 
@@ -909,6 +956,10 @@ internal class RoomSession(
                 if (first) JamLog.event("room", "the host answered: ${s.host}, ${s.members.size} in, ${s.next.size} queued")
                 else if (state.value?.phase == Phase.LostHost) JamLog.event("room", "the host is back: state #${s.seq}, ${s.members.size} in")
                 val before = last?.members?.map { it.id }?.toSet()
+                // What the host told the room about playing, on the same song: a pause it didn't mean shows here.
+                last?.takeIf { it.track?.id == s.track?.id && it.playing != s.playing }?.let {
+                    JamLog.event("sync", "the host said ${if (s.playing) "play" else "pause"} (state #${s.seq})")
+                }
                 last = s
                 lastAt = now
                 update {
@@ -936,7 +987,17 @@ internal class RoomSession(
             }
             is Msg.Pong -> if (from == hostKey && msg.to == me) {
                 val rtt = now - msg.c
-                if (rtt in 0..10_000 && rtt <= bestRtt + 50) {
+                // The first Pong sets both clocks and the round trip; the rest only better
+                // them (a faster answer, or one that tops the best by no more than its
+                // own jitter). Without the first-Pong case the best round trip, at its
+                // start-up value, overflowed and NO Pong was ever taken: the clock gap
+                // stayed at zero and a guest whose clock differed from the host's was
+                // seeked back into line every few seconds, over and over.
+                if (rtt in 0..10_000 && (bestRtt == Long.MAX_VALUE || rtt <= bestRtt + 50)) {
+                    if (bestRtt == Long.MAX_VALUE && offset == 0L && rtt > 0) {
+                        val learned = clockOffset(msg.c, msg.h, now)
+                        if (learned != 0L) JamLog.event("sync", "the host's clock is ${if (learned > 0) "ahead of" else "behind"} ours by ${kotlin.math.abs(learned)} ms (round trip $rtt ms)")
+                    }
                     bestRtt = minOf(bestRtt, rtt)
                     offset = clockOffset(msg.c, msg.h, now)
                 }
@@ -955,8 +1016,11 @@ internal class RoomSession(
             is Msg.React -> reactIn(from, msg, nameOf(from))
             // The DJ's lines: the room's, or this phone's alone (see [Msg.DjSay]).
             is Msg.DjSay -> if (msg.to.isEmpty() || msg.to == me) {
-                JamLog.event("dj", if (msg.to.isEmpty()) "the DJ said to the room: " else "the DJ said to me: ")
-                addChat(ChatLine(DJ_NAME, msg.text.take(2000), fromId = DJ_ID, id = newLineId(), dj = true))
+                JamLog.event("dj", (if (msg.to.isEmpty()) "the DJ said to the room: " else "the DJ said to me: ") + msg.text.take(120) + if (msg.options.isEmpty()) "" else " (${msg.options.size} choices)")
+                // The choices are the line's own body: without them "answer /cancion and the
+                // number" told the asker to pick from a list it never saw.
+                val whole = msg.text + msg.options.mapIndexed { i, o -> "\n${i + 1}. $o" }.joinToString("")
+                addChat(ChatLine(DJ_NAME, whole.take(2000), fromId = DJ_ID, id = newLineId(), dj = true))
             }
             is Msg.Ack -> {
                 val held = msg.ids.filter { id -> id.isNotEmpty() && state.value?.chat?.any { it.mine && it.id == id } == true }
@@ -1002,6 +1066,9 @@ internal class RoomSession(
             val index = p.queue.value.indexOfFirst { it.videoId == track.id }
             if (index >= 0) p.seekToItem(index, start)
             else p.playAll(listOf(track.toSong()) + s.next.map { it.toSong() }, 0, false, "Listening together", start)
+            gapTicks = 0
+            afterSeekGap = null
+            learningGap = false
             settleUntil = now + SETTLE_MS
             measureSeek = s.playing
             if (!s.playing || holding) p.pause() else p.play()
@@ -1023,12 +1090,38 @@ internal class RoomSession(
                 measureSeek = false
                 seekLead = (seekLead - drift).coerceIn(0L, 3_000L)
             }
+            // What our last seek left behind, learned on the first check after it settles —
+            // whichever way the gap then lands. A seek that didn't move the gap is chasing
+            // a reading, and the next one has to know it before it cuts the song again.
+            if (learningGap) { afterSeekGap = drift; learningGap = false }
+            val gap = kotlin.math.abs(drift)
+            gapTicks = if (gap > DRIFT_MS) gapTicks + 1 else 0
             when {
-                kotlin.math.abs(drift) > DRIFT_MS -> {
+                gap > DRIFT_MS -> {
                     setRate(1f)
-                    p.seekTo(target + seekLead)
-                    settleUntil = now + SETTLE_MS
-                    measureSeek = true
+                    // Once a seek has settled, its leftover gap is remembered. A gap that
+                    // didn't move isn't the song's — it's the clocks' or the position read's —
+                    // and seeking again would only cut the song every few seconds. Hold for
+                    // [SEEK_HOLD_MS], saying so once, and let the nudge do what it can; a gap
+                    // that moves (a real drift) is seeked as ever.
+                    val leftover = afterSeekGap
+                    if (leftover != null && kotlin.math.abs(gap - leftover) < 250) {
+                        if (now - lastSeekAt < SEEK_HOLD_MS) return
+                        JamLog.event("sync", "seeking didn't move the gap (${drift} ms): holding off ${SEEK_HOLD_MS / 1000} s — it's the clocks or the reading")
+                        lastSeekAt = now
+                        return
+                    }
+                    afterSeekGap = null
+                    // A seek is heard as a cut, so it takes a gap on two checks running and a
+                    // while since the last one: one reading off isn't worth stopping the song for.
+                    if (gapTicks >= 2 && now - lastSeekAt >= SEEK_GAP_MS) {
+                        JamLog.event("sync", "seeking to close a gap: $drift ms off (target $target, at ${p.currentPositionMs()}), clock gap $offset ms, best round trip ${if (bestRtt == Long.MAX_VALUE) "none" else "$bestRtt ms"}")
+                        p.seekTo(target + seekLead)
+                        settleUntil = now + SETTLE_MS
+                        lastSeekAt = now
+                        measureSeek = true
+                        learningGap = true
+                    }
                 }
                 kotlin.math.abs(drift) > IN_STEP_MS -> setRate(1f - MAX_NUDGE * (drift / NUDGE_FULL_MS).coerceIn(-1f, 1f))
                 else -> setRate(1f)
@@ -1160,7 +1253,9 @@ internal class RoomSession(
                 val what = if (cmd.action == "queue") com.opentune.i18n.Tr.f("{0} songs like: {1}", cmd.count, cmd.text) else cmd.text
                 addChat(ChatLine(myName, com.opentune.i18n.Tr.f("Asked the DJ for {0}", what), mine = true, fromId = me, id = id))
                 JamLog.event("dj", "asking the DJ by command: " + cmd.action + " '" + what + "', line " + id)
-                send(Msg.DjRequest(cmd.action, cmd.text, cmd.count, id))
+                // The host's own message never comes back from the relays, so its request goes to the DJ directly.
+                if (hosting) handleDjRequest(me, myName, Msg.DjRequest(cmd.action, cmd.text, cmd.count, id))
+                else send(Msg.DjRequest(cmd.action, cmd.text, cmd.count, id))
                 return
             }
             DjCommands.Parsed.Plain -> Unit

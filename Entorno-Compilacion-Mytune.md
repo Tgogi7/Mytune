@@ -1,5 +1,14 @@
 # Entorno de compilación Mytune — tarjeta de preparación
 
+> **Actualizado el 29/12/2026.** Cambios de esta ronda: todo el montaje (JDK,
+> SDK de Android, licencias, paquetes) está en un solo script,
+> `setup_env.sh` (se entrega aparte): se lanza en segundo plano y en ~1,5 minutos (medido el 29/12 en la ronda 3: JDK 10 s, SDK 1 min)
+> deja el entorno listo. Gradle se lanza con `gw.sh <tarea>` (también aparte),
+> que ya lleva las banderas de abajo. Los tests del escritorio son **182** hoy (ronda 4).
+> Los procesos lanzados con `nohup … &` desde la shell **mueren al cerrarse la
+> shell**: lo que deba seguir corriendo se lanza con el modo "en segundo plano"
+> de la herramienta, no con `&`.
+
 > **Para qué es este documento:** la próxima vez que haya que verificar el proyecto
 > Mytune (compilar y probar antes de entregar), este archivo se le pasa a la IA al
 > empezar, para que monte el entorno de una sola pasada, sin descubrir de nuevo
@@ -45,6 +54,14 @@ Con `cd` en la raíz del repo y con esto siempre delante:
 GRADLE_USER_HOME=/home/z/my-project/gradle-home JAVA_HOME=/home/z/my-project/jdk
 ```
 
+Los dos scripts (`setup_env.sh`, `gw.sh`) se guardan en
+`/home/z/my-project/scripts/` y se lanzan así:
+
+```
+bash /home/z/my-project/scripts/setup_env.sh          # una sola vez
+/home/z/my-project/scripts/gw.sh :desktop:compileKotlin   # ya lleva las banderas
+```
+
 1. **Compila el escritorio** (~2 min tras calentar):
    `./gradlew :desktop:compileKotlin`
 2. **Tests del escritorio** (~2–3 min; incluye la sala real anfitrión+invitado y
@@ -68,10 +85,10 @@ GRADLE_USER_HOME=/home/z/my-project/gradle-home JAVA_HOME=/home/z/my-project/jdk
      `/home/z/my-project/scripts/`):
      `./gradlew --init-script /home/z/my-project/scripts/init-testcp.gradle :desktop:printTestCp`
      → guarda el bloque `TESTCP_START…TESTCP_END` en `testcp.txt`.
-  2. Correr la suite DIRECTO con JUnit 4 (los 175 tests, mismos resultados):
+  2. Correr la suite DIRECTO con JUnit 4 (los 182 tests, mismos resultados):
      `scripts/run-tests-direct.sh` (usa `testcp.txt`, `org.junit.runner.JUnitCore`,
      y las mismas propiedades del task: `-Dopentune.vault=memory -Dopentune.audio=null
-     -Dopentune.learn=memory -Dopentune.live=false`). Sale `OK (175 tests)`.
+     -Dopentune.learn=memory -Dopentune.live=false`). Sale `OK (182 tests)`.
 - **"Compile without Kotlin daemon"** (un aviso RMI del daemon de Kotlin): cae
   al compilador en proceso y SIGUE SOLO — normal aquí, no es un fallo.
 
@@ -131,7 +148,26 @@ GRADLE_USER_HOME=/home/z/my-project/gradle-home JAVA_HOME=/home/z/my-project/jdk
 1. `chmod +x gradlew` (si toca).
 2. `local.properties` con el `sdk.dir`.
 3. `:desktop:compileKotlin` verde.
-4. `:desktop:test` verde (los ~176 tests; los de red viva saltan solos).
+4. `:desktop:test` verde (182 tests; los de red viva saltan solos).
 5. `:app:compileDebugKotlin` verde.
 6. `CAMBIOS.md` con la ronda nueva escrita.
 7. Zip sin `.git`/`build`/`local.properties`; el doc de entorno APARTE.
+
+### Nota de la ronda 3 (29/12)
+
+- Los scripts de esta ronda están en `scripts/setup_env.sh` y `scripts/gw.sh` del zip. El de
+  montaje acepta `SKIP_NDK=1` si falta disco (con 5 GB libres entró completo).
+- `gw.sh` lleva ya `-Djava.io.tmpdir` y `TMPDIR`; no hace falta ponerlas a mano.
+- Tiempos medidos con caché fría en un sandbox de 2 CPU / 8 GB: compilar escritorio + Android
+  la primera vez ~5 min (dependencias incluidas); después, escritorio ~2 min, `:desktop:test`
+  ~1,5 min, Android ~3,5 min.
+
+### Nota de la ronda 4 (29/12)
+
+- `SettingsShots` (en `desktop/src/test`) dibuja cada panel de ajustes del PC en un PNG sin
+  pantalla, con `-Dopentune.shots=<carpeta>`. Sirvió para VER el solapamiento de "Listen
+  together" y confirmar el arreglo. Ahora también dibuja el grupo LISTEN. La imagen se puede
+  leer con un modelo de visión desde la shell (`z-ai vision`).
+- Los scripts `setup_env.sh` y `gw.sh` son SOLO para la IA en el sandbox: montan JDK y SDK y
+  lanzan Gradle con las banderas de abajo. El usuario de Windows no los necesita para nada
+  (pueden ignorarse o borrarse del zip).

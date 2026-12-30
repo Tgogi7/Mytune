@@ -59,7 +59,7 @@ class SettingsShots {
         shotVault()
         AppSettings.updateTheme { it.copy(mode = ThemeMode.DARK) }
         // Each group's pane, tall enough for all its rows.
-        listOf("LOOK" to 2200, "PLAYBACK" to 1300, "SOURCES" to 2200, "SOUND" to 1500, "LYRICS" to 2000, "ACCOUNTS" to 2000, "SERVER" to 1000, "ABOUT" to 1600)
+        listOf("LOOK" to 2200, "PLAYBACK" to 1300, "LISTEN" to 2000, "SOURCES" to 2200, "SOUND" to 1500, "LYRICS" to 2000, "ACCOUNTS" to 2000, "SERVER" to 1000, "ABOUT" to 1600)
             .forEach { (g, h) -> shoot("settings-${g.lowercase()}-dark", 1600, h) { Page(g) } }
         shoot("settings-narrow-dark", 900, 1800) { Page("PLAYBACK") }
         // Search: the groups that hold the words, all shown, the rows found lit.

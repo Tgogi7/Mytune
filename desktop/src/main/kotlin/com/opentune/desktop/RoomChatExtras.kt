@@ -249,6 +249,7 @@ private fun GifSheet(onGif: (String) -> Unit) {
             if (!more) gifs = emptyList()
             val fresh = (page?.gifs ?: emptyList()).filter { it !in gifs }
             gifs = gifs + fresh
+            com.opentune.data.together.JamLog.event("gif", "the picker's page " + (if (more) "after " + before + ": " else "first: ") + "${(page?.gifs ?: emptyList()).size} came, ${fresh.size} new (${gifs.size} shown)${if (page?.next == null) ", the last of it" else ""}")
             // A page that brought nothing new, or whose token came back the one
             // it was asked with, is the search's end: asking again would only
             // show the same GIFs over again.
@@ -287,13 +288,17 @@ private fun GifSheet(onGif: (String) -> Unit) {
                 items(gifs) { url ->
                     val source = remember { MutableInteractionSource() }
                     val hovered by source.collectIsHoveredAsState()
-                    AsyncImage(
-                        model = url, contentDescription = "GIF", contentScale = ContentScale.Crop,
-                        modifier = Modifier.aspectRatio(1.3f).clip(RoundedCornerShape(8.dp))
+                    // Moving, as it moves in the chat (see [AnimatedGif]): a still
+                    // frame showed a picture there was no way to tell apart until
+                    // it was sent.
+                    Box(
+                        Modifier.aspectRatio(1.3f).clip(RoundedCornerShape(8.dp))
                             .background(if (hovered) PageInk.hover else PageInk.field)
                             .hoverable(source)
                             .clickable(interactionSource = source, indication = null) { onGif(url) },
-                    )
+                    ) {
+                        AnimatedGif(url, Modifier.fillMaxSize(), contentDescription = "GIF")
+                    }
                 }
                 if (searching) item {
                     Box(Modifier.aspectRatio(1.3f).fillMaxWidth(), contentAlignment = Alignment.Center) {

@@ -828,7 +828,7 @@ private fun PlayerTogetherButton(onOpenTogether: (() -> Unit)?) {
                 val name = com.opentune.data.together.Together.savedName.ifBlank { com.opentune.data.account.AccountStore.account.value?.name.orEmpty() }
                 if (name.isNotBlank()) DropdownMenuItem(
                     text = { Text("Start a room") }, leadingIcon = { Icon(Glyph.PersonAdd, null) },
-                    onClick = { open = false; com.opentune.data.together.Together.create(name); Notice.show("Room started") },
+                    onClick = { open = false; if (com.opentune.data.together.Together.create(name) != null) Notice.show("Room started") },
                 )
                 if (onOpenTogether != null) DropdownMenuItem(
                     text = { Text(if (name.isBlank()) "Start or join a room" else "Join a friend's room") }, leadingIcon = { Icon(Glyph.People, null) },

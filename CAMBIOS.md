@@ -5,6 +5,140 @@ Todo verificado: el proyecto compila completo (APK debug incluido, con el
 código nativo de core). Abre la carpeta en Android Studio y compila como
 siempre; nada de tu configuración del servidor Debian cambia.
 
+## NUEVO — ronda 4 del 29 de diciembre: los latidos del invitado (la causa de verdad), el DJ con criterio y los ajustes en su sitio
+
+Leído el log nuevo de la jam con la instrumentación de la ronda 3: **por fin hay causa comprobada
+para los "latidos" del invitado Android**. Cada 3 segundos la sala escribía
+`sync seeking to close a gap: ~-800 ms … clock gap 0 ms, best round trip none` — el mismo
+desfase, una y otra vez, con la diferencia de relojes en 0 y **ningún Pong contado**. Verificado:
+`:desktop:compileKotlin`, `:desktop:test` (**182 tests**, 3 nuevos) y `:app:compileDebugKotlin`.
+
+1. **Por qué sonaba entrecortado el invitado Android (y en el PC no).** El reloj del celular
+   iba ~800 ms adelantado respecto al PC, y la sala, creyendo que el invitado iba atrás, lo
+   **adelantaba de golpe 0,8 s cada 3 segundos**: eso era el "corte y sigue". La diferencia de
+   relojes debía corregirla el `Pong` del anfitrión… que **nunca se contaba**: el primer `Pong`
+   se comparaba con "mejor tiempo de ida y vuelta hasta ahora" estando este en su valor de
+   arranque (un número enorme), y `ese valor + 50` **desbordaba y daba negativo**, así que el
+   primer Pong — y todos — se rechazaban. La diferencia quedaba en 0 para siempre. Corregido:
+   el primer Pong se acepta siempre, y de ahí en adelante solo uno mejor (o casi igual).
+   Además, ahora el log dice al entrar cuánto se diferencia el reloj del anfitrión
+   (`the host's clock is ahead of ours by 800 ms`).
+2. **Y una red de seguridad para el futuro:** si una búsqueda no mueve el desfase (porque es
+   de relojes o de la lectura de la posición, no de la canción), el invitado **deja de buscar
+   30 s** en vez de cortar la canción cada 3 s, y lo dice en el log (`seeking didn't move the
+   gap… holding off`). Un desfase que sí cambie se sigue corrigiendo como siempre.
+3. **El DJ muestra la lista.** Cuando dice "Tengo varias que pueden ser. Responde /cancion y
+   el número", ahora **las opciones numeradas van debajo** (antes el mensaje viajaba con la
+   lista y quien lo recibía la tiraba: había que adivinar el número). También las ve el
+   anfitrión cuando se pregunta a sí mismo.
+4. **El DJ entiende a quién y qué le pides** (mismos comandos, más precisos):
+   - `/cancion se preparó @@ozuna` — la @@ marca los artistas: si el nombre solo da lugar a
+     dudas, el artista las cierra. También un pedazo de letra con @@artista.
+   - `/cola 10 ozuna se preparó` — la primera es la mejor coincidencia de eso que pediste;
+     **las demás ya no son 10 títulos con las mismas palabras**: son del mismo artista y de lo
+     que suena con ella (la radio de la canción). Se acabaron las colas de 10 "Se Preparó
+     (versión X)".
+   - `/cola 10 @@ozuna @reggaeton` — @@ los artistas, @ el género, `#` cualquier otra cosa.
+     Sin marcador, lo que escribas se toma como antes.
+   - `/cola 10 azar` — el DJ elige (de lo que la sala ha puesto) y `/cola 10 como esta` — a
+     partir de la que suena.
+   - `/ayuda` explica todo esto.
+5. **Los GIFs se mueven en el buscador del PC** (antes solo el primer fotograma: no había
+   forma de saber cuál era hasta enviarlo).
+6. **Los GIFs de Android:** la fila "Searching…" que aparecía y desaparecía encima de la
+   cuadrícula con cada página hacía saltar el layout con el dedo encima — se quitó (el pie de
+   la propia cuadrícula ya indica la carga). Y el buscador deja en el log de la jam una línea
+   por página (`gif the picker's page …`), en los dos, para ver de una vez por qué se recarga
+   en vez de paginar si vuelve a pasar.
+7. **El log de la jam en Android ya no tiene tope de 400 KB:** sin límite, como en el PC (se
+   puede vaciar desde Ajustes como siempre).
+8. **Los ajustes de Android, en capas como el resto:** "Listen together" es ahora una fila
+   más de la lista de Ajustes (dentro de "Listening") que abre **su propia página** con las
+   tres cosas: el servidor de la jam (dirección, token y el interruptor), el servidor de
+   stickers y GIFs, y el log. Ya no están tiradas arriba de los ajustes.
+9. **Los ajustes del PC arreglados:** en "Listen together" las dos tarjetas se dibujaban una
+   ENCIMA de la otra (la sección nueva y la del log compartían el mismo hueco: texto sobre
+   texto, botones inalcanzables, por eso había que usar Tab). Ahora van apiladas. Verificado
+   con una captura del propio panel (SettingsShots, que ahora también fotografía "LISTEN").
+
+**Lo que se vio en los logs y sigue abierto:** el PC como invitado salió y volvió a entrar a la
+sala cinco veces (21:23–21:45 del día anterior) porque dejaba de RECIBIR mensajes aunque podía
+enviar — con tu Debian de servidor también pasó dos veces al principio y luego se quedó bien.
+El Android invitado también se quedó 69 segundos sin avanzar (00:17–00:18, su canción
+congelada mientras el PC seguía): eso es la conexión del invitado descargando la canción, no
+la sala. Si vuelve a pasar lo de recibir, el log sin tope y las líneas `gif`/`sync` lo dirán.
+
+## NUEVO — ronda 3 del 29 de diciembre: el túnel propio de la jam, el DJ del anfitrión y los cortes del invitado
+
+Corrige lo que salió mal con la ronda 2 al probarlo en serio (PC con Windows y un Android),
+leyendo los dos logs de la jam. Todo en Android y en PC a la vez, porque la sala es el mismo
+código en los dos. Verificado: `:desktop:compileKotlin`, `:desktop:test` (**181 tests**, 3
+nuevos) y `:app:compileDebugKotlin`, los tres en verde. Lo de dos aparatos (punto 6) es tuyo.
+
+1. **La app ya no se cierra al crear o entrar a una sala con "La jam por tu túnel" encendido.**
+   La dirección del relay se armaba con una herramienta que solo admite `http`/`https` y
+   reventaba con `unexpected scheme: wss` (en la tablet al entrar, en el celular al crear). Ahora
+   la dirección se comprueba y el `wss://` se escribe como texto; si algo falla, la sala va por
+   los relays públicos y nada se cierra. También acepta una dirección pegada como `wss://…`.
+2. **El DJ ya responde al anfitrión.** `/cola 10 morat` escrito por el anfitrión se enviaba a los
+   relays y nunca volvía (cada aparato descarta sus propios mensajes), así que DJ Nep no hacía
+   nada; a los invitados sí les funcionaba. Ahora la petición del anfitrión va directa al DJ.
+   Test nuevo: el anfitrión pide `/cola 2` y su cola crece en 2, con la línea del DJ.
+3. **La música y la jam ya no comparten servidor.** "La jam por tu túnel" tomaba la dirección y
+   el token del **proxy de música**, así que usar el túnel obligaba a pasar la música por el
+   servidor. Ahora la jam tiene sus propios campos (dirección y token del túnel), guardados
+   aparte, y el proxy de música vuelve a ser solo para quien usa una VPN que bloquea el audio.
+   - **PC:** el interruptor salió de "Music proxy". En "Listen together" hay una sección nueva,
+     "The jam by your tunnel", con dirección, token y el interruptor.
+   - **Android:** el log de la jam, el servidor de stickers y el interruptor estaban sueltos
+     arriba de los ajustes. Ahora es **una sola sección "Listen together"** con su título, en
+     este orden: **Servidor de la jam** (dirección, token, Guardar y el interruptor "La jam por
+     túnel"), **Servidor de stickers y GIFs**, **Log de la jam**.
+   - Con el interruptor encendido y la dirección vacía, la sala va por los relays públicos y el
+     log dice `the jam would go by the house's tunnel, but no address is set`.
+   - La dirección `trycloudflare.com` **cambia cada vez que reinicias el túnel**: actualízala ahí.
+4. **Un invitado que cambia de camino ya no deja viva la sala vieja.** Al probar el otro camino
+   (12 s sin anfitrión) se abría la nueva sin cerrar la anterior, que seguía conectada y
+   gastando batería. Ahora se cierra primero.
+5. **El invitado ya no suena entrecortado por dos causas que estaban en el código** (los logs
+   no traían líneas de búsqueda ni de pausa, así que no se puede afirmar cuál fue la tuya; por
+   eso se añadió lo del punto 7):
+   - **El atasco de un instante en el anfitrión ya no pausa a todos.** El anfitrión avisaba
+     `playing = false` en cuanto su reproductor "cargaba" un instante (un cambio de calidad que
+     reabre la canción, una rebuferrada breve), y **todos los invitados se pausaban y seguían**.
+     En el log del PC hay una de esas a las 20:06:02 (`host: paused Tutu` y `host: playing Tutu`
+     en el mismo segundo). Ahora solo se avisa pausa si el atasco dura más de 2 s. Test nuevo.
+   - **El invitado solo busca cuando seguro está desfasado.** Buscaba en cuanto una lectura
+     pasaba de 400 ms, y una lectura aislada que saltara cortaba la canción. Ahora hace falta
+     que el desfase supere 400 ms en dos comprobaciones seguidas y que hayan pasado 3 s desde
+     la última búsqueda. La corrección fina por velocidad sigue igual. Test nuevo.
+6. **La jam ya no tira la app.** Crear sala, entrar y cambiar de camino no pueden lanzar un
+   error que cierre la app: si fallan, se escribe en el log de la jam (etiqueta `error`) y sale
+   un aviso ("The room couldn't be opened. Try again.").
+7. **Los cierres inesperados dejan rastro y se pueden compartir.**
+   - Android ya guardaba la última caída; ahora guarda además `files/crash/ultimo-crash.txt`
+     con fecha, versión de la app y modelo, y **al reabrir la app sale un aviso**: "La app se
+     cerró de forma inesperada", el error en sus primeras líneas, y dos botones, **Compartir**
+     (el diálogo de compartir de Android con el archivo) y **Cerrar**. Se muestra una vez por
+     caída.
+   - PC: la caída también se escribe en el log de la jam (`error`).
+   - El log de la jam del invitado anota ahora cada búsqueda por desfase (desfase, posición
+     objetivo y actual, diferencia de relojes y mejor tiempo de id y vuelta), cada pausa o
+     reanudación que el anfitrión manda, y cada atasco largo del anfitrión. Las líneas del DJ
+     llevan el texto de lo que dijo (antes salía vacío: `the DJ said to the room:` a secas).
+8. **Cómo probar el corte del invitado (punto 5):** tras escuchar una canción entera en el
+   invitado, exporta el log de la jam del invitado. Si aparecen líneas `sync … seeking to close
+   a gap` seguidas, el problema es de relojes o de posición; si aparecen `sync … the host said
+   pause` y `… play` seguidos, el anfitrión está pausando la sala (su conexión o su reproductor);
+   si no aparece ninguna de las dos y aun así se corta, el corte es del reproductor del
+   invitado y no de la sala.
+
+**Lo que se vio en los logs y no se tocó:** el PC como invitado salió y volvió a entrar a la
+misma sala cinco veces entre las 21:23 y las 21:45 (sin el mensaje de cambio de camino, así
+que no fue automático: fue el botón Unirse o el enlace de invitación). Y a las 22:38 el Android
+perdió al anfitrión (`lost touch with the host`, 24 s sin noticias) aunque el chat seguía
+llegando: eso es del lado del anfitrión (Valerie) y el log nuevo del punto 7 lo dirá la próxima.
+
 ## NUEVO — ronda 2 del 29 de diciembre: el túnel de Cloudflare y DJ Nep funcionando
 
 **Todo por tu Debian: música y jam por el mismo enlace y token**

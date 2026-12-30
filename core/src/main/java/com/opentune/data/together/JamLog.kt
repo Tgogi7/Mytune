@@ -18,12 +18,12 @@ object JamLog {
     private var file: java.io.File? = null
 
     /**
-     * How big the log may grow before its oldest half is let go. The phone keeps
-     * its 400KB; the computer sets no limit ([Long.MAX_VALUE] or 0 — a whole
-     * session's worth, so a problem far back can still be read back), which is
-     * the point of the desktop's black box.
+     * How big the log may grow before its oldest half is let go. No cap, on the
+     * phone or the computer: a problem from hours back has to be readable. It
+     * can still be emptied from Settings, and it starts over with each app
+     * process.
      */
-    @Volatile var capBytes: Long = 400 * 1024
+    @Volatile var capBytes: Long = 0
 
     /** The stamp every line is written with, its own clock, readable by a person. */
     private val stamp = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)

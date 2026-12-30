@@ -67,23 +67,39 @@ object Together {
         JamLog.event("relay", if (on) "the jam will travel by the house's tunnel" else "the jam will travel by the public relays")
     }
 
-    /**
-     * The tunnel's relay: the music proxy's address and token (the same link
-     * the songs go through), with the relay's own path —
-     * `wss://<the proxy's address>/relay?token=<the token>`. Null when no
-     * proxy address is set, which is all a tunnel needs.
-     */
-    fun tunnelRelay(): String? {
-        val base = AppSettings.playback.value.audioRelayUrl.trim().trimEnd('/')
-        if (base.isEmpty()) return null
-        val url = base.toHttpUrlOrNull() ?: return null
-        return url.newBuilder().scheme(if (url.scheme == "http") "ws" else "wss").encodedPath("/").addPathSegment("relay")
-            .apply { AppSettings.playback.value.audioRelayToken.trim().takeIf { it.isNotEmpty() }?.let { setQueryParameter("token", it) } }
-            .build().toString()
+    /** The jam's own server (see SERVIDOR-DEBIAN.md): its address and token, kept apart from the music proxy's. */
+    fun jamUrl(): String = prefs?.getString("jam_url", "") ?: ""
+
+    fun jamToken(): String = prefs?.getString("jam_token", "") ?: ""
+
+    fun setJamServer(url: String, token: String) {
+        prefs?.edit { putString("jam_url", url.trim()); putString("jam_token", token.trim()) }
     }
 
-    /** The relays a room uses: the tunnel's one, or the public ones. */
-    fun relayUrls(tunnel: Boolean): List<String> = if (tunnel) listOfNotNull(tunnelRelay()) else RELAYS
+    /**
+     * The tunnel's relay, from the jam's own address and token ([jamUrl], [jamToken] — never the
+     * music proxy's, which is for the sound alone): `wss://<address>/relay?token=<token>`, or
+     * `ws://` when the address is `http://`. Null when no address is set or it isn't a web
+     * address. It never throws: a room that can't use the tunnel goes by the public relays.
+     */
+    fun tunnelRelay(): String? = runCatching {
+        var base = jamUrl().trim().trimEnd('/')
+        if (base.isEmpty()) return@runCatching null
+        // An address given as the relay itself (wss:// or ws://) is understood too.
+        val givenRelay = base.startsWith("ws://", true) || base.startsWith("wss://", true)
+        val secure = !base.startsWith("ws://", true)
+        if (givenRelay) base = "http://" + base.substringAfter("://")
+        // Parsed only to check the address and take its parts: the relay's own scheme is built as text.
+        val http = base.toHttpUrlOrNull() ?: return@runCatching null
+        val port = if (http.port == 80 || http.port == 443) "" else ":${http.port}"
+        val token = jamToken().trim()
+        // ws:// for an http:// address or a ws:// one; wss:// for the rest.
+        (if (if (givenRelay) !secure else http.scheme == "http") "ws://" else "wss://") + http.host + port + "/relay" +
+            (if (token.isEmpty()) "" else "?token=" + java.net.URLEncoder.encode(token, "UTF-8"))
+    }.getOrNull()
+
+    /** The relays a room uses: the tunnel's one, or the public ones when there's no tunnel to use. */
+    fun relayUrls(tunnel: Boolean): List<String> = if (tunnel) listOfNotNull(tunnelRelay()).ifEmpty { RELAYS } else RELAYS
 
     /** Which way the guest in this room should try: the house's setting, unless the host was found to use the other (see [watchTransport]). */
     private var forceTunnel: Boolean? = null
@@ -129,6 +145,10 @@ object Together {
     private fun switchTransport(code: RoomCode, name: String, tunnel: Boolean) {
         triedTunnel += tunnel
         forceTunnel = tunnel
+        // The room on the old way is closed first: left alone it kept knocking on the relays and
+        // spending the battery for a host that isn't there.
+        session?.stop(saying = false)
+        session = null
         start(code, name, hosting = false)
     }
 
@@ -322,10 +342,16 @@ object Together {
         get() = prefs?.getString("name", null).orEmpty()
         private set(value) { prefs?.edit { putString("name", value) } }
 
-    fun create(name: String): RoomCode {
+    /** A room that couldn't be opened or joined: said in the log and on the screen, never a crash. */
+    private fun roomFailure(what: String, e: Throwable) {
+        JamLog.event("error", "$what failed: ${e.javaClass.simpleName}${e.message?.let { " — ${it.take(120)}" } ?: ""}")
+        notice(com.opentune.i18n.Tr.t("The room couldn't be opened. Try again."))
+    }
+
+    fun create(name: String): RoomCode? {
         leave()
         val code = RoomCode.generate()
-        start(code, name, hosting = true)
+        try { start(code, name, hosting = true) } catch (e: Exception) { roomFailure("opening the room", e); return null }
         return code
     }
 
@@ -333,7 +359,7 @@ object Together {
         if (session?.code == code && _room.value?.phase != Phase.Ended) return
         leave()
         forceTunnel = null
-        start(code, name, hosting = false)
+        try { start(code, name, hosting = false) } catch (e: Exception) { roomFailure("joining the room", e) }
     }
 
     private fun start(code: RoomCode, name: String, hosting: Boolean) {
@@ -351,7 +377,7 @@ object Together {
         // with its own and follows the host (see [watchTransport]).
         val tunnel = if (hosting) { triedTunnel.clear(); jamTunnel() } else (forceTunnel ?: jamTunnel()).also { triedTunnel += it }
         val urls = relayUrls(tunnel)
-        JamLog.event("relay", "the room travels by ${transportName(tunnel)}${if (urls.isEmpty()) " — no tunnel address is set, so the public relays stand in" else ""}")
+        JamLog.event("relay", if (urls.isEmpty()) "the jam would go by the house's tunnel, but no address is set: the public relays carry it" else "the room travels by ${transportName(tunnel)}")
         session = RoomSession(
             code, clean, hosting, p, RelayPool(if (urls.isEmpty()) RELAYS else urls, listOf(filter), if (tunnel) 1 else RelayPool.PUBLISH_TO), _room, ::notice, main, askToJoin, talk,
             chatLog = RoomChatLog(appContext ?: return, code.tag),

@@ -229,8 +229,7 @@ fun TogetherScreen(contentPadding: PaddingValues, code: String?, onBack: () -> U
     // island sits on top of the dock.
     if (r == null || (opening && r.hosting)) {
         StartRoom(code, onBack, contentPadding, opening = opening && r != null, onStart = { name ->
-            Together.create(name)
-            opening = true
+            opening = Together.create(name) != null
         })
     } else {
         RoomView(r, onBack, contentPadding, openInvite = inviteFor == r.code.raw)
@@ -2341,6 +2340,8 @@ private fun StickerSheet(onDismiss: () -> Unit) {
             // [GifLinks.searchPage]).
             gifPos = null
             val first = GifLinks.searchPage(query, null)
+            val came = first?.gifs?.size ?: 0
+            com.opentune.data.together.JamLog.event("gif", "the picker searched for \"$query\": $came came${if (first?.next == null) ", the last of it" else ""}")
             results = first?.gifs ?: emptyList()
             gifPos = first?.next
             gifMore = first?.next != null
@@ -2359,6 +2360,8 @@ private fun StickerSheet(onDismiss: () -> Unit) {
                 // What this page had that the search hadn't already shown: a
                 // page sometimes carries a picture the last one did too.
                 val fresh = page.gifs.filter { it !in results }
+                val said = "after " + before + ": " + page.gifs.size + " came, " + fresh.size + " new (" + (results.size + fresh.size) + " shown)" + (if (page.next == null) ", the last of it" else "")
+                com.opentune.data.together.JamLog.event("gif", "the picker's page $said")
                 gifPos = page.next
                 results = results + fresh
                 // The search is done when nothing new came, or the token came
@@ -2519,13 +2522,11 @@ private fun StickerSheet(onDismiss: () -> Unit) {
                             else Icon(ImageVector.vectorResource(AppIcons.Search), "Search GIFs")
                         }
                     }
-                    if (searching) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                            Spacer(Modifier.width(10.dp))
-                            Text("Searching…", style = MaterialTheme.typography.bodyMedium)
-                        }
-                    } else if (results.isEmpty()) {
+                    // No row of its own for the search: it came and went above the
+                    // grid with every page, and the grid jumping under the finger
+                    // looked like the whole thing starting over. The grid's own
+                    // footer says it (see the item at the end of it).
+                    if (results.isEmpty()) {
                         Text(
                             "Search Tenor's GIFs from here: no link, no account, nothing to sign up for.",
                             style = MaterialTheme.typography.bodySmall,
@@ -2858,30 +2859,71 @@ private fun RoomSettings(r: Together.Room, modifier: Modifier = Modifier) {
  * public hosts. Empty takes it back to the public ones.
  */
 /**
- * The jam by the house's tunnel (see [Together.jamTunnel]): a switch next to
- * the music proxy's settings. It uses the proxy's own link and token, so
- * there's a switch only — no address to repeat. The host's switch is the one
- * that counts: a guest follows wherever the host is.
+ * The jam's own server (see SERVIDOR-DEBIAN.md): the house's tunnel the rooms travel by, with
+ * its address and token — the jam's own, kept apart from the music proxy's (which is for the
+ * sound alone). The host's switch is the one that counts: a guest follows wherever the host is.
  */
 @Composable
 fun JamTunnelCard() {
-    val playback by AppSettings.playback.collectAsState()
+    var url by remember { mutableStateOf(Together.jamUrl()) }
+    var token by remember { mutableStateOf(Together.jamToken()) }
     val on = remember { mutableStateOf(Together.jamTunnel()) }
-    val hasLink = playback.audioRelayUrl.isNotBlank()
     Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp).roomCard().padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(ImageVector.vectorResource(AppIcons.Podcasts), null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+            Icon(ImageVector.vectorResource(AppIcons.Dns), null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
             Spacer(Modifier.width(8.dp))
-            Text("The jam by your tunnel", style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
-            Switch(checked = on.value && hasLink, enabled = hasLink, onCheckedChange = { on.value = it; Together.setJamTunnel(it) })
+            Text("Jam server", style = MaterialTheme.typography.bodyLarge)
         }
         Spacer(Modifier.height(4.dp))
         Text(
-            if (!hasLink) "Set the music proxy's address first: the jam uses the same link and token."
-            else if (on.value) "Rooms you host travel through your server instead of the public relays. Guests follow the host automatically, whichever their switch says."
-            else "Off: rooms use the public relays. Turn it on to send rooms through your server (fewer battery-draining connections, no one else's limits).",
+            "Rooms you host can travel by your own server (a Debian behind a Cloudflare tunnel) instead of the public relays: fewer connections, no one else's limits. The address changes each time the tunnel restarts. This is separate from the music proxy.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(10.dp))
+        Field("Server address", url, { url = it }, "https://abc.trycloudflare.com")
+        Spacer(Modifier.height(8.dp))
+        Field("Token", token, { token = it }, "None")
+        Spacer(Modifier.height(8.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("The jam by your tunnel", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+            Switch(checked = on.value, onCheckedChange = { on.value = it; Together.setJamTunnel(it) })
+        }
+        Text(
+            if (on.value && url.isBlank()) "On, but no address is saved yet: rooms use the public relays until there is one."
+            else if (on.value) "Rooms you host travel through your server. Guests follow the host automatically."
+            else "Off: rooms use the public relays.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            Button(
+                onClick = { Together.setJamServer(url, token); url = Together.jamUrl(); token = Together.jamToken() },
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+            ) { Text("Save") }
+        }
+    }
+}
+
+/** A labelled one-line text field, in the style of the room's cards. */
+@Composable
+private fun Field(label: String, value: String, onValue: (String) -> Unit, hint: String) {
+    Column {
+        Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.height(4.dp))
+        BasicTextField(
+            value, onValue, singleLine = true,
+            textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+            modifier = Modifier.fillMaxWidth().height(ISLAND_ROW)
+                .background(MaterialTheme.colorScheme.surfaceContainerHighest, CircleShape),
+            decorationBox = { field ->
+                Box(Modifier.padding(horizontal = 18.dp), contentAlignment = Alignment.CenterStart) {
+                    if (value.isEmpty()) Text(hint, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    field()
+                }
+            },
         )
     }
 }

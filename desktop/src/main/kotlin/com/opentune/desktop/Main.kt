@@ -324,5 +324,7 @@ internal object CrashLog {
         }
         file.appendText(text)
         note("Error on ${thread.name}, written to crash.log: $error")
+        // The jam's log gets it too: a room's problem is read there, and a crash ends the room.
+        runCatching { com.opentune.data.together.JamLog.event("error", "the app crashed on ${thread.name}: ${error.javaClass.name}${error.message?.let { " — ${it.take(160)}" } ?: ""} at ${error.stackTrace.firstOrNull()?.let { "${it.className}.${it.methodName}:${it.lineNumber}" } ?: "?"}") }
     }
 }

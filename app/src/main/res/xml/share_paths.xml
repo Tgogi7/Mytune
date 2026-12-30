@@ -2,4 +2,6 @@
 <!-- The picture made for sharing a song, kept in the cache until the next share. -->
 <paths>
     <cache-path name="shared" path="shared/" />
+    <!-- The last crash's report, offered to share when the app opens again (see CrashNotice). -->
+    <files-path name="crash" path="crash/" />
 </paths>

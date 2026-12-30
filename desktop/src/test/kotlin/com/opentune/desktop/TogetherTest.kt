@@ -83,10 +83,21 @@ class TogetherTest {
         override val upNext = _upNext.asStateFlow()
         override val currentIndex = _index.asStateFlow()
         override val playWhenReady = _pwr.asStateFlow()
-        override val isBuffering = MutableStateFlow(false).asStateFlow()
+        /** Whether the player is stuck loading; a test sets it (see [buffering]). */
+        private val _buffering = MutableStateFlow(false)
+        override val isBuffering = _buffering.asStateFlow()
+        fun buffering(on: Boolean) { _buffering.value = on }
         override val seeks: SharedFlow<Unit> = MutableSharedFlow(extraBufferCapacity = 8)
+        /** How many times the room seeked this player. */
+        var seeksByRoom = 0
         private var pos = 0L
-        override fun currentPositionMs() = pos
+        // A player that keeps time like a real one: from [since], the position advances by itself.
+        private var clockFrom = 0L
+        private var clockAt = 0L
+        fun keepTime(from: Long) { clockFrom = from; clockAt = System.currentTimeMillis() }
+        /** The position jumps to [at], as a skipped reading or a clock slip would make it. */
+        fun jump(at: Long) { clockFrom = at; clockAt = System.currentTimeMillis() }
+        override fun currentPositionMs() = if (clockAt == 0L) pos else clockFrom + (System.currentTimeMillis() - clockAt)
         override fun setRate(rate: Float) = Unit
         private fun refresh() {
             _song.value = _queue.value.getOrNull(_index.value)
@@ -94,10 +105,10 @@ class TogetherTest {
         }
         override fun play() { _pwr.value = true }
         override fun pause() { _pwr.value = false }
-        override fun seekTo(positionMs: Long) { pos = positionMs }
-        override fun seekToItem(index: Int, positionMs: Long) { _index.value = index; pos = positionMs; refresh() }
+        override fun seekTo(positionMs: Long) { pos = positionMs; seeksByRoom++; if (clockAt != 0L) keepTime(positionMs) }
+        override fun seekToItem(index: Int, positionMs: Long) { _index.value = index; pos = positionMs; if (clockAt != 0L) keepTime(positionMs); refresh() }
         override fun playAll(songs: List<Song>, startIndex: Int, shuffle: Boolean, source: String?, startPositionMs: Long) {
-            _queue.value = songs; _index.value = startIndex; pos = startPositionMs; refresh()
+            _queue.value = songs; _index.value = startIndex; pos = startPositionMs; if (clockAt != 0L) keepTime(startPositionMs); refresh()
         }
         override fun replaceUpcoming(songs: List<Song>) { _queue.value = _queue.value.take(_index.value + 1) + songs; refresh() }
         override fun addToQueue(song: Song) { _queue.value = _queue.value + song; refresh() }
@@ -265,6 +276,11 @@ class TogetherTest {
         val before = hostPlayer.queue.value.size
         onThread { guest.say("/cola 3 reggaeton para bailar") }
         waitFor("three songs in the host's queue") { hostPlayer.queue.value.size == before + 3 }
+        // A queue that names the artists: the best match first, and the rest from the
+        // same artists and what plays along, not more of the same title.
+        val beforeArtists = hostPlayer.queue.value.size
+        onThread { guest.say("/cola 2 algo @@artist") }
+        waitFor("two songs in for the artists") { hostPlayer.queue.value.size == beforeArtists + 2 }
         waitFor("they are DJ Nep's") { hostState.value!!.queue.takeLast(3).all { it.by == "DJ Nep" } }
         waitFor("the phone sees the queue as DJ Nep's") { guestState.value!!.queue.takeLast(3).all { it.by == "DJ Nep" } }
         waitFor("the phone sees its own ask") { guestState.value!!.chat.any { it.mine && it.text.contains("3") && it.text.contains("reggaeton") } }
@@ -272,13 +288,29 @@ class TogetherTest {
         waitFor("the phone sees the DJ's line") { guestState.value!!.chat.any { it.dj && it.name == "DJ Nep" } }
         assertTrue("the ask went to the host only, never to the room as chat", hostState.value!!.chat.none { it.name == "Ravi" && it.text.contains("reggaeton") })
 
-        // One song with a name no title matches: offered back as options, picked by number.
+        // One song with a name no title matches: offered back as numbered options, picked by number.
         val beforeOne = hostPlayer.queue.value.size
         onThread { guest.say("/cancion zzz") }
         waitFor("the phone is offered choices") { guestState.value!!.chat.any { it.dj && it.text.contains("/cancion") } }
+        // The choices themselves are in the line: an ask to pick a number without the
+        // numbers to pick from was no ask at all.
+        waitFor("the choices are written under the ask") { guestState.value!!.chat.any { it.dj && it.text.contains("/cancion") && it.text.contains("2. ") } }
+        // The host, asking itself, sees its own private answer too (its messages never come back).
+        onThread { host.say("/cancion zzz") }
+        waitFor("the host is offered its own choices") { hostState.value!!.chat.any { it.dj && it.text.contains("2. ") } }
         onThread { guest.say("/cancion 2") }
         waitFor("one song in") { hostPlayer.queue.value.size == beforeOne + 1 }
         waitFor("the phone is told which") { guestState.value!!.chat.any { it.dj && it.text.contains("Song 12") } }
+
+        // The HOST's own command: its message never comes back from the relays, so it used to
+        // be asked and never answered. Now it goes to the DJ directly.
+        val beforeMine = hostPlayer.queue.value.size
+        val djLinesBefore = hostState.value!!.chat.count { it.dj }
+        onThread { host.say("/cola 2 algo") }
+        waitFor("two songs in the host's queue, from the host's own ask") { hostPlayer.queue.value.size == beforeMine + 2 }
+        waitFor("the host reads the DJ's answer to itself") { hostState.value!!.chat.count { it.dj } == djLinesBefore + 1 }
+        waitFor("the host's ask is on its own screen") { hostState.value!!.chat.any { it.mine && it.text.contains("2") } }
+        assertTrue("the host's ask never went out as chat", guestState.value!!.chat.none { it.name == "Asha" && it.text.contains("algo") })
 
         // Help stays on the phone; nothing reaches the host.
         val hostLines = hostState.value!!.chat.size
@@ -287,6 +319,112 @@ class TogetherTest {
         delay(300)
         assertEquals("help is local", hostLines, hostState.value!!.chat.size)
         onThread { host.stop(saying = true) }
+    }
+
+    /** The jam's own server: the tunnel's relay is built from ITS address and token, as text, and never throws. */
+    @Test fun theTunnelsRelayComesFromTheJamsOwnServer() {
+        val t = com.opentune.data.together.Together
+        // The jam's settings live in the app's own preferences: a fresh set, as a new install's.
+        runCatching { t.init(android.content.Context(kotlin.io.path.createTempDirectory("jam").toFile())) }
+        t.setJamServer("", "")
+        assertEquals("no address: the public relays stand in", t.RELAYS, t.relayUrls(tunnel = true))
+        t.setJamServer("https://abc.trycloudflare.com/", "mi token")
+        assertEquals(listOf("wss://abc.trycloudflare.com/relay?token=mi+token"), t.relayUrls(tunnel = true))
+        t.setJamServer("http://192.168.1.10:8080", "")
+        assertEquals(listOf("ws://192.168.1.10:8080/relay"), t.relayUrls(tunnel = true))
+        // Given as the relay's own address, it's understood.
+        t.setJamServer("wss://abc.trycloudflare.com", "x")
+        assertEquals(listOf("wss://abc.trycloudflare.com/relay?token=x"), t.relayUrls(tunnel = true))
+        t.setJamServer("esto no es una direccion", "x")
+        assertEquals(t.RELAYS, t.relayUrls(tunnel = true))
+        assertEquals(t.RELAYS, t.relayUrls(tunnel = false))
+        t.setJamServer("", "")
+    }
+
+    /** A host whose player rebuffers for a moment doesn't pause the room: only a stall that lasts does. */
+    @Test fun aMomentsRebufferOnTheHostDoesntPauseTheRoom() = runBlocking {
+        val hub = Hub()
+        val code = RoomCode.generate()
+        val hostPlayer = PhonePlayer()
+        val phone = PhonePlayer()
+        val hostState = MutableStateFlow<Together.Room?>(Together.Room(code, true, "Asha"))
+        val guestState = MutableStateFlow<Together.Room?>(Together.Room(code, false, "Ravi"))
+        lateinit var host: RoomSession
+        lateinit var guest: RoomSession
+        onThread {
+            hostPlayer.playAll(listOf(song(1)), 0, false, null, 0)
+            hostPlayer.play()
+            host = RoomSession(code, "Asha", true, hostPlayer, hub.transport(), hostState, {}, scope, askToJoin = false).also { it.start() }
+            guest = RoomSession(code, "Ravi", false, phone, hub.transport(), guestState, {}, scope, askToJoin = false).also { it.start() }
+        }
+        waitFor("the phone is in and playing") { guestState.value!!.phase == Together.Phase.Live && phone.playWhenReady.value }
+        onThread { hostPlayer.buffering(true) }
+        delay(1_200)
+        assertTrue("a rebuffer under two seconds isn't told to the room", guestState.value!!.playing)
+        waitFor("a stall that lasts is told", timeoutMs = 8_000) { !guestState.value!!.playing }
+        assertTrue("the host itself still means to play", hostPlayer.playWhenReady.value)
+        onThread { hostPlayer.buffering(false) }
+        waitFor("and going on is told") { guestState.value!!.playing }
+        onThread { host.stop(saying = true); guest.stop(saying = true) }
+    }
+
+    /**
+     * A guest seeks for a gap on two checks running and no sooner than three seconds after the
+     * last seek: one reading off never cuts the song, and a jumpy reading can't cut it again and again.
+     */
+    @Test fun aGuestSeeksOnlyForAGapThatLasts() = runBlocking {
+        val hub = Hub()
+        val code = RoomCode.generate()
+        val hostPlayer = PhonePlayer()
+        val phone = PhonePlayer()
+        val hostState = MutableStateFlow<Together.Room?>(Together.Room(code, true, "Asha"))
+        val guestState = MutableStateFlow<Together.Room?>(Together.Room(code, false, "Ravi"))
+        lateinit var host: RoomSession
+        lateinit var guest: RoomSession
+        onThread {
+            hostPlayer.playAll(listOf(song(1)), 0, false, null, 0)
+            hostPlayer.keepTime(30_000)
+            // Both keep time like real players: the gap is only what the test makes.
+            phone.keepTime(0)
+            hostPlayer.play()
+            host = RoomSession(code, "Asha", true, hostPlayer, hub.transport(), hostState, {}, scope, askToJoin = false).also { it.start() }
+            guest = RoomSession(code, "Ravi", false, phone, hub.transport(), guestState, {}, scope, askToJoin = false).also { it.start() }
+        }
+        waitFor("the phone is in and playing") { guestState.value!!.phase == Together.Phase.Live && phone.playWhenReady.value }
+        val seeks0 = phone.seeksByRoom
+        // A reading off for a blink: back before two checks have seen it.
+        onThread { phone.jump(phone.currentPositionMs() + 5_000) }
+        delay(60)
+        onThread { phone.jump(phone.currentPositionMs() - 5_000) }
+        delay(900)
+        assertEquals("one reading off doesn't seek", seeks0, phone.seeksByRoom)
+        // A gap that stays: seeked once, on the second check.
+        onThread { phone.jump(phone.currentPositionMs() + 5_000) }
+        waitFor("a gap that lasts is closed") { phone.seeksByRoom > seeks0 }
+        val afterFirst = phone.seeksByRoom
+        // The gap comes back at once: the player is left alone for three seconds.
+        delay(700)
+        onThread { phone.jump(phone.currentPositionMs() + 5_000) }
+        delay(1_500)
+        assertEquals("no second seek within three seconds of the last", afterFirst, phone.seeksByRoom)
+        waitFor("then it's closed", timeoutMs = 6_000) { phone.seeksByRoom > afterFirst }
+        onThread { host.stop(saying = true); guest.stop(saying = true) }
+    }
+
+    /** The asks' own grammar: @@ for artists, @ for genre, # for the rest, and the special modes. */
+    @Test fun anAskCanSayWhatItMeans() {
+        val plain = com.opentune.data.together.parseAsk("se preparó @@ozuna, becky g @reggaeton #para bailar")
+        assertEquals("se preparó", plain.what)
+        assertEquals(listOf("ozuna", "becky g"), plain.artists)
+        assertEquals("reggaeton", plain.genre)
+        assertEquals("para bailar", plain.extra)
+        assertEquals("auto", plain.mode)
+        assertEquals("random", com.opentune.data.together.parseAsk("azar").mode)
+        assertEquals("random", com.opentune.data.together.parseAsk("sorpréndeme").mode)
+        assertEquals("like", com.opentune.data.together.parseAsk("como esta").mode)
+        assertEquals("like", com.opentune.data.together.parseAsk("like this").mode)
+        assertEquals("", com.opentune.data.together.parseAsk("@@ozuna").what)
+        assertEquals(listOf("ozuna"), com.opentune.data.together.parseAsk("@@ozuna").artists)
     }
 
     @Test fun commandsAreReadOnlyAtTheStart() {

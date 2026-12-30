@@ -153,6 +153,12 @@ internal val SETTINGS_CATEGORIES = listOf(
         ),
     ),
     SettingsCategory(
+        "together", "Listen together", "A room's own server and tunnel, the stickers and GIFs server, and the jam's log", AppIcons.Podcasts,
+        listOf(
+            "Listen together" to listOf("Jam server", "Sticker and GIF server", "The jam's log"),
+        ),
+    ),
+    SettingsCategory(
         "updates", "Updates", "What's new and checking for new versions", AppIcons.Update,
         listOf(
             "Updates" to listOf("What's new", "Check for updates", "Check for updates automatically"),
@@ -172,7 +178,7 @@ internal val SETTINGS_CATEGORIES = listOf(
 /** How the main Settings page groups its pages: what's yours, how it sounds, how it looks, the app. */
 internal val SETTINGS_HOME = listOf(
     "You" to listOf("account", "history"),
-    "Listening" to listOf("audio", "playback", "lyrics"),
+    "Listening" to listOf("audio", "playback", "lyrics", "together"),
     "Look and feel" to listOf("look", "player", "motion"),
     "Your music" to listOf("library", "data"),
     "App" to listOf("updates", "about"),
